@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <filter id="f-shad-medium" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2" flood-color="#14231C" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <ellipse cx="32" cy="59" rx="25" ry="5.5" fill="#14231C" fill-opacity="0.18" />
+
+  <g filter="url(#f-shad-medium)">
+    <!-- Buka Walls (Warm Terracotta / Ochre) -->
+    <path d="M 10 46 L 31 54 L 31 34 L 10 28 Z"
+          fill="#F97316" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 31 54 L 54 45 L 54 26 L 31 34 Z"
+          fill="#EA580C" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- STEEP SLOPING OVERHANGING BUKA ROOF (Classic pitched canteen) -->
+    <path d="M 6 34 L 31 18 L 31 36 Z"
+          fill="#B45309" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 31 18 L 58 30 L 31 36 Z"
+          fill="#78350F" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- Food Serving Counter Window -->
+    <path d="M 13 44 L 28 49 L 28 37 L 13 32 Z"
+          fill="#FEF3C7" stroke="#14231C" stroke-width="1.5" />
+
+    <!-- STEAMING BLACK IRON SOUP POT / CAULDRON ON COUNTER -->
+    <g transform="translate(19, 41)">
+      <!-- Black iron pot body -->
+      <ellipse cx="4" cy="4" rx="4" ry="3" fill="#1E293B" stroke="#14231C" stroke-width="1.2" />
+      <path d="M 0 3 Q 4 1 8 3" stroke="#F59E0B" stroke-width="1" />
+      <!-- Steam Wisps -->
+      <path d="M 2 1 Q 1 -2 3 -4 M 5 1 Q 6 -2 5 -4" stroke="#FFFFFF" stroke-width="1" stroke-linecap="round" opacity="0.85" />
+    </g>
+
+    <!-- Entrance Door on Right -->
+    <path d="M 35 52 L 46 47 L 46 37 L 35 41 Z"
+          fill="#78350F" stroke="#14231C" stroke-width="1.4" />
+
+    <!-- "BUKA" / HOT FOOD SIGNBOARD ON ROOF -->
+    <g transform="translate(31, 14)">
+      <rect x="-8" y="-6" width="16" height="8" rx="2" fill="#DC2626" stroke="#14231C" stroke-width="1.2" />
+      <text x="0" y="0" font-size="5" font-weight="900" fill="#FFFFFF" text-anchor="middle" font-family="sans-serif">BUKA</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <filter id="s-shad-medium" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2" flood-color="#14231C" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <ellipse cx="32" cy="59" rx="25" ry="5.5" fill="#14231C" fill-opacity="0.18" />
+
+  <g filter="url(#s-shad-medium)">
+    <!-- Chic Pastel Walls (Soft Pink / Violet) -->
+    <path d="M 9 46 L 31 54 L 31 30 L 9 24 Z"
+          fill="#FDF2F8" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 31 54 L 54 45 L 54 22 L 31 30 Z"
+          fill="#EC4899" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- Decorative Parapet Roof with Crown Arch -->
+    <path d="M 9 24 Q 20 16 31 18 Q 42 16 54 22 L 31 30 Z"
+          fill="#DB2777" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- ELEGANT ARCHED BOUTIQUE WINDOW -->
+    <path d="M 12 43 L 26 48 L 26 34 Q 19 30 12 33 Z"
+          fill="#FCE7F3" stroke="#14231C" stroke-width="1.5" />
+    <path d="M 19 33 L 19 46" stroke="#EC4899" stroke-width="1" />
+
+    <!-- Arched Salon Doorway -->
+    <path d="M 35 52 L 46 47 L 46 36 Q 40 33 35 37 Z"
+          fill="#BE185D" stroke="#14231C" stroke-width="1.5" />
+
+    <!-- RETRO HAIR DRYER HOOD SILHOUETTE SIGN ON ROOF -->
+    <g transform="translate(31, 11)">
+      <circle cx="0" cy="0" r="6" fill="#FDF2F8" stroke="#14231C" stroke-width="1.5" />
+      <!-- Dryer dome & stand -->
+      <path d="M -3 0 Q 0 -4 3 0 L 2 3 L -2 3 Z" fill="#DB2777" />
+      <line x1="0" y1="3" x2="0" y2="5" stroke="#14231C" stroke-width="1" />
+      <path d="M -2 5 L 2 5" stroke="#14231C" stroke-width="1" />
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <filter id="c-shad-small" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2" flood-color="#14231C" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <ellipse cx="32" cy="59" rx="25" ry="5.5" fill="#14231C" fill-opacity="0.18" />
+
+  <g filter="url(#c-shad-small)">
+    <!-- Left Wall (Clean Medical White) -->
+    <path d="M 8 46 L 31 54 L 31 36 L 8 28 Z"
+          fill="#F0FDF4" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- Right Wall (Emerald Accent) -->
+    <path d="M 31 54 L 54 45 L 54 27 L 31 36 Z"
+          fill="#10B981" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- Isometric Roof -->
+    <path d="M 8 28 L 31 20 L 54 27 L 31 36 Z"
+          fill="#065F46" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    
+
+    <!-- Dispenser Counter Window on Left -->
+    <path d="M 12 43 L 26 48 L 26 36 L 12 31 Z"
+          fill="#D1FAE5" stroke="#14231C" stroke-width="1.4" />
+    <line x1="19" y1="33" x2="19" y2="46" stroke="#047857" stroke-width="1.2" />
+
+    <!-- Sliding Pharmacy Door on Right -->
+    <path d="M 35 52 L 48 47 L 48 37 L 35 42 Z"
+          fill="#FFFFFF" stroke="#14231C" stroke-width="1.4" />
+    <!-- Small Green Cross on Door -->
+    <path d="M 40 43 h 3 v 3 h -3 v -3 Z" fill="#10B981" />
+
+    <!-- PROMINENT 3D MEDICAL GREEN CROSS ON ROOF -->
+    <g transform="translate(31, 15)">
+      <path d="M -3 -8 h 6 v 5 h 5 v 6 h -5 v 5 h -6 v -5 h -5 v -6 h 5 Z"
+            fill="#10B981" stroke="#14231C" stroke-width="1.8" stroke-linejoin="round" />
+      <path d="M -1.5 -6.5 h 3 v 4 h 4 v 3 h -4 v 4 h -3 v -4 h -4 v -3 h 4 Z"
+            fill="#FFFFFF" />
+    </g>
+  </g>
+</svg>

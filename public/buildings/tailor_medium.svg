@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <filter id="t-shad-medium" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2" flood-color="#14231C" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <ellipse cx="32" cy="59" rx="25" ry="5.5" fill="#14231C" fill-opacity="0.18" />
+
+  <g filter="url(#t-shad-medium)">
+    <!-- Tailor Atelier Walls (Purple / Indigo) -->
+    <path d="M 9 46 L 31 54 L 31 32 L 9 26 Z"
+          fill="#8B5CF6" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 31 54 L 54 45 L 54 24 L 31 32 Z"
+          fill="#6D28D9" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- A-FRAME STEEP ROOF -->
+    <path d="M 7 32 L 31 18 L 31 34 Z"
+          fill="#7C3AED" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+    <path d="M 31 18 L 56 28 L 31 34 Z"
+          fill="#4C1D95" stroke="#14231C" stroke-width="2" stroke-linejoin="round" />
+
+    <!-- Large Fitting Window -->
+    <path d="M 12 43 L 26 48 L 26 35 L 12 30 Z"
+          fill="#EDE9FE" stroke="#14231C" stroke-width="1.5" />
+
+    <!-- Tailor's Dress Dummy / Mannequin Silhouette inside -->
+    <path d="M 18 35 Q 19 33 20 35 L 21 41 L 17 41 Z" fill="#6D28D9" />
+    <line x1="19" y1="41" x2="19" y2="45" stroke="#14231C" stroke-width="1" />
+
+    <!-- Atelier Doorway with Colorful Fabric Swatches -->
+    <path d="M 35 52 L 47 47 L 47 37 L 35 41 Z"
+          fill="#1E1B4B" stroke="#14231C" stroke-width="1.4" />
+    <!-- Rolls of Fabric leaning outside -->
+    <line x1="49" y1="48" x2="47" y2="39" stroke="#F43F5E" stroke-width="2.5" stroke-linecap="round" />
+    <line x1="51" y1="47" x2="49" y2="38" stroke="#06B6D4" stroke-width="2.5" stroke-linecap="round" />
+
+    <!-- VINTAGE SEWING MACHINE SILHOUETTE ROOF SIGN -->
+    <g transform="translate(31, 13)">
+      <circle cx="0" cy="0" r="6.5" fill="#F59E0B" stroke="#14231C" stroke-width="1.5" />
+      <!-- Sewing machine body & needle arm -->
+      <path d="M -3.5 2 L 3.5 2 L 3.5 0 L 1.5 0 L 1.5 -2.5 L -3.5 -2.5 L -3.5 -1 L -1 -1 L -1 0 L -3.5 0 Z"
+            fill="#1E1B4B" stroke="#14231C" stroke-width="0.8" />
+      <circle cx="3.5" cy="-1" r="1.2" fill="#FFFFFF" stroke="#14231C" stroke-width="0.8" />
+    </g>
+  </g>
+</svg>

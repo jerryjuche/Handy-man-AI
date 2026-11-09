@@ -1,0 +1,6 @@
+{
+  "name": "Handy Man - Voice-First Neighbourhood Marketplace",
+  "description": "A voice-first neighbourhood services and goods marketplace for Nigeria, launching in Ikorodu, Lagos. Live cartoon 3D map, private calls, bookings, and catalogue.",
+  "requestFramePermissions": ["geolocation", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
