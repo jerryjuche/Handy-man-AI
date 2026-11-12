@@ -6,14 +6,16 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
+    "build": "node -e 'process.exit(Number(process.versions.node.split(\".\")[0]) >= 20 ? 0 : 1)' 2>/dev/null && vite build || bun ./node_modules/vite/bin/vite.js build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/rules.test.ts src/features/matching/matching.test.ts src/core/domain/stateMachines.test.ts",
+    "test": "tsx --test src/utils/rules.test.ts src/features/matching/matching.test.ts src/core/domain/stateMachines.test.ts src/core/domain/speech.test.ts server/elevenlabs.test.ts",
+    "voice:smoke": "tsx scripts/voice-smoke.ts",
     "verify": "npm run lint && npm run test && npm run build"
   },
   "dependencies": {
+    "@elevenlabs/elevenlabs-js": "^2.78.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

@@ -43,6 +43,44 @@ export interface TranslationStrings {
   navProfile: string;
   demoModeRibbon: string;
   demoModeNotice: string;
+  voiceLab: VoiceLabStrings;
+}
+
+export interface VoiceLabStrings {
+  title: string;
+  subtitle: string;
+  adminOnly: string;
+  checking: string;
+  deniedTitle: string;
+  deniedBody: string;
+  tokenLabel: string;
+  tokenHelper: string;
+  tokenSubmit: string;
+  unconfiguredTitle: string;
+  unconfiguredBody: string;
+  errorTitle: string;
+  errorBody: string;
+  retry: string;
+  language: string;
+  sampleNotice: string;
+  phraseLabel: string;
+  play: string;
+  playing: string;
+  record: string;
+  recording: string;
+  transcribe: string;
+  transcribing: string;
+  transcript: string;
+  noTranscript: string;
+  timings: string;
+  ttsTime: string;
+  sttTime: string;
+  notRun: string;
+  unsupported: string;
+  audioLimit: string;
+  backToApp: string;
+  micDenied: string;
+  serverOffline: string;
 }
 
 export const translations: Record<'en' | 'pcm', TranslationStrings> = {
@@ -89,6 +127,42 @@ export const translations: Record<'en' | 'pcm', TranslationStrings> = {
     navProfile: 'Profile',
     demoModeRibbon: 'Demo Mode (Ikorodu, Lagos)',
     demoModeNotice: 'Using local seeded data and browser speech. Add Supabase & Indigenius keys for cloud sync.',
+    voiceLab: {
+      title: 'Voice lab',
+      subtitle: 'Test Eleven v3 speech and Scribe v2 transcription.',
+      adminOnly: 'Administrators only',
+      checking: 'Checking your admin role...',
+      deniedTitle: 'Admin access required',
+      deniedBody: 'This page checks profiles.is_admin in Supabase. Sign in as an administrator, then paste your access token.',
+      tokenLabel: 'Supabase access token',
+      tokenHelper: 'The token is kept in memory only and checked on the server.',
+      tokenSubmit: 'Check access',
+      unconfiguredTitle: 'Admin checks are not configured',
+      unconfiguredBody: 'Set SUPABASE_URL and SUPABASE_ANON_KEY on the server. The lab stays closed until then.',
+      errorTitle: 'The voice lab could not load',
+      errorBody: 'Check the server log and try again.',
+      retry: 'Try again',
+      language: 'Language',
+      sampleNotice: 'Sample phrases. Change the text to test your own wording.',
+      phraseLabel: 'Text to speak',
+      play: 'Play',
+      playing: 'Playing...',
+      record: 'Record',
+      recording: 'Recording. Tap to stop.',
+      transcribe: 'Transcribe',
+      transcribing: 'Transcribing...',
+      transcript: 'Transcript',
+      noTranscript: 'No transcript yet. Record a phrase, then transcribe it.',
+      timings: 'Timings',
+      ttsTime: 'Speech to playback finished',
+      sttTime: 'Transcription round trip',
+      notRun: 'Not run',
+      unsupported: 'Not supported by ElevenLabs',
+      audioLimit: 'Recordings stop at 20 seconds and 5 MB.',
+      backToApp: 'Back to Handy Man',
+      micDenied: 'The microphone could not be opened.',
+      serverOffline: 'The voice service is not reachable. Ask an administrator to check the server settings.',
+    },
   },
   pcm: {
     appName: 'Handy Man',
@@ -133,6 +207,42 @@ export const translations: Record<'en' | 'pcm', TranslationStrings> = {
     navProfile: 'Profile',
     demoModeRibbon: 'Demo Mode (Ikorodu, Lagos)',
     demoModeNotice: 'Dey run with local Ikorodu data & browser audio. Connect Supabase & Indigenius for cloud sync.',
+    voiceLab: {
+      title: 'Voice lab',
+      subtitle: 'Test Eleven v3 speech and Scribe v2 transcription.',
+      adminOnly: 'Na admin only',
+      checking: 'We dey check your admin role...',
+      deniedTitle: 'Admin access needed',
+      deniedBody: 'This page dey check profiles.is_admin for Supabase. Sign in as admin, then paste your access token.',
+      tokenLabel: 'Supabase access token',
+      tokenHelper: 'We no dey save the token. Server dey check am.',
+      tokenSubmit: 'Check access',
+      unconfiguredTitle: 'Admin check no dey set',
+      unconfiguredBody: 'Set SUPABASE_URL and SUPABASE_ANON_KEY on the server. Lab go stay closed until then.',
+      errorTitle: 'Voice lab no fit load',
+      errorBody: 'Check the server log, then try again.',
+      retry: 'Try again',
+      language: 'Language',
+      sampleNotice: 'Sample phrases. Change the text to test your own wording.',
+      phraseLabel: 'Text wey you wan speak',
+      play: 'Play',
+      playing: 'E dey play...',
+      record: 'Record',
+      recording: 'E dey record. Tap to stop.',
+      transcribe: 'Transcribe',
+      transcribing: 'E dey transcribe...',
+      transcript: 'Transcript',
+      noTranscript: 'No transcript yet. Record a phrase, then transcribe am.',
+      timings: 'Timings',
+      ttsTime: 'Speech reach end of playback',
+      sttTime: 'Transcription round trip',
+      notRun: 'Never run',
+      unsupported: 'ElevenLabs no dey support am',
+      audioLimit: 'Recording stop at 20 seconds and 5 MB.',
+      backToApp: 'Go back to Handy Man',
+      micDenied: 'We no fit open the microphone.',
+      serverOffline: 'Voice service no dey reachable. Ask an administrator to check the server settings.',
+    },
   },
 };
 

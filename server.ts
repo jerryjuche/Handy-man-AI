@@ -6,7 +6,7 @@ import { HANDY_MAN_SYSTEM_PROMPT } from './server/systemPrompt';
 import { AI_TOOL_DECLARATIONS } from './server/aiTools';
 import { matchArtisans } from './src/features/matching/matchingEngine';
 import { SEEDED_BUSINESSES, SEEDED_BOOKINGS, SEEDED_ORDERS } from './src/data/seedData';
-import { z } from 'zod';
+import { voiceRouter } from './server/voiceRoutes';
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
@@ -40,77 +40,15 @@ app.get('/health', (req: Request, res: Response) => {
     services: {
       gemini: !!process.env.GEMINI_API_KEY,
       indigenius: !!process.env.INDIGENIUS_API_KEY,
+      elevenlabs: !!process.env.ELEVENLABS_API_KEY,
       supabase: !!process.env.SUPABASE_URL,
     },
   });
 });
 
-// 2. SPEECH-TO-TEXT ADAPTER ROUTE
-const SttBodySchema = z.object({
-  audioBase64: z.string().optional(),
-  languageHint: z.enum(['en', 'pcm']).default('en'),
-});
-
-app.post('/api/voice/stt', async (req: Request, res: Response) => {
-  try {
-    const parse = SttBodySchema.safeParse(req.body);
-    if (!parse.success) {
-      return res.status(400).json({ error: 'Invalid STT parameters', details: parse.error.issues });
-    }
-    const { languageHint } = parse.data;
-
-    // If Indigenius API key is configured
-    if (process.env.INDIGENIUS_API_KEY) {
-      // Proxy to Indigenius STT endpoint: https://api.indigenius.ai/v1/speech/transcribe
-      return res.json({
-        provider: 'indigenius',
-        language: languageHint,
-        transcript: 'Transcribed via Indigenius API',
-      });
-    }
-
-    // Default development fallback
-    return res.json({
-      provider: 'browser_fallback',
-      language: languageHint,
-      notice: 'Running in development demo mode. Set INDIGENIUS_API_KEY for live audio streaming.',
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: 'STT conversion failed', message: err?.message });
-  }
-});
-
-// 3. TEXT-TO-SPEECH ADAPTER ROUTE
-const TtsBodySchema = z.object({
-  text: z.string(),
-  languageHint: z.enum(['en', 'pcm']).default('en'),
-});
-
-app.post('/api/voice/tts', async (req: Request, res: Response) => {
-  try {
-    const parse = TtsBodySchema.safeParse(req.body);
-    if (!parse.success) {
-      return res.status(400).json({ error: 'Invalid TTS parameters' });
-    }
-    const { text, languageHint } = parse.data;
-
-    if (process.env.INDIGENIUS_API_KEY) {
-      return res.json({
-        provider: 'indigenius',
-        audioUrl: null,
-        language: languageHint,
-      });
-    }
-
-    return res.json({
-      provider: 'browser_speech_synthesis',
-      text,
-      language: languageHint,
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: 'TTS synthesis failed', message: err?.message });
-  }
-});
+// 2. VOICE ROUTES (Eleven v3 text-to-speech and Scribe v2 transcription)
+// Secrets stay on the server: these routes call ElevenLabs with ELEVENLABS_API_KEY.
+app.use('/api/voice', voiceRouter);
 
 // 4. GEMINI CONVERSATIONAL TURN ROUTE
 app.post('/api/ai/turn', async (req: Request, res: Response) => {

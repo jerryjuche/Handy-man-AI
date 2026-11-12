@@ -6,6 +6,9 @@ import {
   Order, 
   RequestSummary 
 } from '../domain/models';
+import { SpeechLanguage } from '../domain/speech';
+
+export type { SpeechLanguage };
 
 // 1. BUSINESS REPOSITORY PORT
 export interface BusinessRepository {
@@ -56,11 +59,12 @@ export interface ChatRepository {
 
 // 6. SPEECH AND AI PORTS
 export interface SpeechToTextPort {
-  transcribe(audioBlob: Blob, languageHint: 'en' | 'pcm'): Promise<string>;
+  // durationMs is recorded by the caller so the server can enforce its 20 second cap.
+  transcribe(audioBlob: Blob, languageHint: SpeechLanguage, durationMs: number): Promise<string>;
 }
 
 export interface TextToSpeechPort {
-  speak(text: string, languageHint: 'en' | 'pcm'): Promise<void>;
+  speak(text: string, languageHint: SpeechLanguage): Promise<void>;
   stop(): void;
 }
 

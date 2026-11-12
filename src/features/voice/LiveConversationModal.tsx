@@ -36,6 +36,10 @@ import {
   VoiceConversationContext,
   UserVoicePreferences,
 } from '../../core/domain/stateMachines';
+import { SpeechToTextPort, TextToSpeechPort } from '../../core/ports';
+import { SpeechLanguage, isSttSupported } from '../../core/domain/speech';
+import { ElevenLabsSpeechToText, createTextToSpeech, loadSpeechCapabilities } from '../../infra/ElevenLabsSpeech';
+import { BrowserTextToSpeech } from '../../infra/BrowserSpeech';
 
 interface LiveConversationModalProps {
   isOpen: boolean;
@@ -168,6 +172,14 @@ export const LiveConversationModal: React.FC<LiveConversationModalProps> = ({
   const userScrolledUpRef = useRef<boolean>(false);
   const detectedLocationRef = useRef<string | null>(null);
 
+  // Server speech adapters: ElevenLabs when configured, browser voice otherwise.
+  const ttsReadyRef = useRef<Promise<TextToSpeechPort> | null>(null);
+  const sttRef = useRef<SpeechToTextPort | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const recordingStartedAtRef = useRef<number>(0);
+  const recordingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Voice Conversation Context State Machine Ref
   const voiceContextRef = useRef<VoiceConversationContext>(
     createInitialVoiceConversationContext(loadUserVoicePreferences())
@@ -199,41 +211,134 @@ export const LiveConversationModal: React.FC<LiveConversationModalProps> = ({
     } catch {}
   };
 
-  // Text-to-speech audio player
+  // Text-to-speech audio player. ElevenLabs when configured, browser voice otherwise.
   const speakAudio = (text: string, onEnd?: () => void) => {
     if (isMuted) {
       if (onEnd) onEnd();
       return;
     }
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1.05;
-      utterance.pitch = 1.0;
-      utterance.lang = language === 'pcm' ? 'en-NG' : 'en-US';
+    const finish = () => {
+      setTurnState('listening');
+      if (onEnd) onEnd();
+    };
 
-      utterance.onend = () => {
-        setTurnState('listening');
-        if (onEnd) onEnd();
-      };
-      utterance.onerror = () => {
-        setTurnState('listening');
-        if (onEnd) onEnd();
+    setTurnState('ai_speaking');
+
+    const ready = ttsReadyRef.current;
+    if (!ready) {
+      setTimeout(finish, 800);
+      return;
+    }
+
+    ready
+      .then((speaker) => speaker.speak(text, language as SpeechLanguage))
+      .then(finish)
+      .catch(() => {
+        // Keep the session usable when the server voice is unavailable.
+        new BrowserTextToSpeech()
+          .speak(text, language as SpeechLanguage)
+          .then(finish)
+          .catch(finish);
+      });
+  };
+
+  // Record a turn, then let the server transcribe it with Scribe.
+  const startListening = () => {
+    if (sttRef.current) {
+      void startRecording();
+      return;
+    }
+    startSpeechRecognition();
+  };
+
+  const startRecording = async () => {
+    const locHint = detectedLocationRef.current ? ` (${detectedLocationRef.current})` : '';
+    setFriendlyStatus(
+      language === 'pcm'
+        ? `I dey listen... talk am${locHint}`
+        : `Listening... Speak now${locHint}`
+    );
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      chunksRef.current = [];
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunksRef.current.push(event.data);
       };
 
-      setTurnState('ai_speaking');
-      window.speechSynthesis.speak(utterance);
-    } else {
-      setTimeout(() => {
-        setTurnState('listening');
-        if (onEnd) onEnd();
-      }, 1000);
+      recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const durationMs = performance.now() - recordingStartedAtRef.current;
+        const blob = new Blob(chunksRef.current, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+        void transcribeRecording(blob, durationMs);
+      };
+
+      recorder.start();
+      recorderRef.current = recorder;
+      recordingStartedAtRef.current = performance.now();
+      setTurnState('listening');
+      recordingTimerRef.current = setTimeout(() => finishRecording(), 12000);
+    } catch {
+      // Microphone refused or unsupported: fall back to browser recognition.
+      sttRef.current = null;
+      startSpeechRecognition();
     }
   };
 
-  // Start speech recognition (snappy 750ms silence detection)
-  const startListening = () => {
+  const finishRecording = () => {
+    if (recordingTimerRef.current) {
+      clearTimeout(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    const recorder = recorderRef.current;
+    if (!recorder || recorder.state === 'inactive') return;
+    recorder.stop();
+    recorderRef.current = null;
+  };
+
+  const stopRecording = () => {
+    if (recordingTimerRef.current) {
+      clearTimeout(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = null;
+      recorder.stop();
+      recorder.stream.getTracks().forEach((track) => track.stop());
+    }
+    recorderRef.current = null;
+    chunksRef.current = [];
+  };
+
+  const transcribeRecording = async (blob: Blob, durationMs: number) => {
+    setTurnState('thinking');
+    setFriendlyStatus(language === 'pcm' ? 'Dey transcribe...' : 'Transcribing...');
+    try {
+      const text = await sttRef.current!.transcribe(
+        blob,
+        language as SpeechLanguage,
+        durationMs
+      );
+      if (text.trim()) {
+        handleUserUtterance(text.trim());
+      } else {
+        setFriendlyStatus('I did not catch that. Please try again.');
+        setTurnState('listening');
+      }
+    } catch {
+      setFriendlyStatus('Transcription failed. Tap to speak again.');
+      setTurnState('listening');
+    }
+  };
+
+  // Browser speech recognition (snappy 750ms silence detection)
+  const startSpeechRecognition = () => {
     setTurnState('listening');
     const locHint = detectedLocationRef.current ? ` (${detectedLocationRef.current})` : '';
     setFriendlyStatus(language === 'pcm' ? `I dey listen... talk am${locHint}` : `Listening... Speak now${locHint}`);
@@ -388,6 +493,13 @@ export const LiveConversationModal: React.FC<LiveConversationModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    ttsReadyRef.current = createTextToSpeech();
+    void loadSpeechCapabilities().then((capabilities) => {
+      const canTranscribe =
+        capabilities.configured && isSttSupported(language as SpeechLanguage);
+      sttRef.current = canTranscribe ? new ElevenLabsSpeechToText() : null;
+    });
+
     playAudioChime('connect');
     setTurnState('connecting');
     setMessages([]);
@@ -440,6 +552,8 @@ export const LiveConversationModal: React.FC<LiveConversationModalProps> = ({
       clearTimeout(timer);
       clearInterval(sessionTimerRef.current);
       stopSpeechRecognition();
+      stopRecording();
+      ttsReadyRef.current?.then((speaker) => speaker.stop()).catch(() => {});
       if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -448,6 +562,8 @@ export const LiveConversationModal: React.FC<LiveConversationModalProps> = ({
 
   const handleEndSession = () => {
     stopSpeechRecognition();
+    stopRecording();
+    ttsReadyRef.current?.then((speaker) => speaker.stop()).catch(() => {});
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -465,7 +581,9 @@ export const LiveConversationModal: React.FC<LiveConversationModalProps> = ({
 
   // Handle tap-to-speak button
   const handleTapToSpeakAction = () => {
-    if (turnState === 'listening') {
+    if (turnState === 'listening' && sttRef.current) {
+      finishRecording();
+    } else if (turnState === 'listening') {
       if (currentCaption.trim()) {
         handleUserUtterance(currentCaption.trim());
       } else {
