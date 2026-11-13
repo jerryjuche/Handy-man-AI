@@ -167,6 +167,9 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
     voiceId
   )}?output_format=mp3_44100_128`;
 
+  // Eleven v3 does not list Yoruba (only 74 languages). Eleven v4 added Yoruba (94 languages).
+  const modelId = input.language === 'yo' ? 'eleven_v4' : ELEVENLABS_TTS_MODEL;
+
   const response = await callElevenLabs(url, {
     method: 'POST',
     headers: {
@@ -176,7 +179,7 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
     },
     body: JSON.stringify({
       text: input.text,
-      model_id: ELEVENLABS_TTS_MODEL,
+      model_id: modelId,
       language_code: languageCode,
     }),
   });
@@ -201,7 +204,7 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
   return {
     audio,
     contentType: response.headers.get('content-type') || 'audio/mpeg',
-    model: ELEVENLABS_TTS_MODEL,
+    model: modelId,
   };
 }
 
