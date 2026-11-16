@@ -3,8 +3,11 @@ import path from 'node:path';
 
 /**
  * Persistent Credit Guard for ElevenLabs.
- * Caps daily characters at 400 and monthly characters at 8,000 (configurable).
- * Persists counters to .voice-lab/credit-guard.json so restarts do not bypass limits.
+ * Enforces caps on:
+ * 1. Speech characters (daily & monthly)
+ * 2. Transcription duration in seconds (daily & monthly)
+ * Persists counters to .voice-lab/credit-guard.json for lab/dev,
+ * with database sync capability in production.
  */
 
 const STORAGE_DIR = path.resolve(process.cwd(), '.voice-lab');
@@ -13,6 +16,8 @@ const STORAGE_FILE = path.join(STORAGE_DIR, 'credit-guard.json');
 export interface CreditGuardState {
   dailyChars: number;
   monthlyChars: number;
+  dailyAudioSec: number;
+  monthlyAudioSec: number;
   lastDay: string; // YYYY-MM-DD
   lastMonth: string; // YYYY-MM
   isQuotaExceeded: boolean;
@@ -26,6 +31,16 @@ export function getDailyCap(): number {
 export function getMonthlyCap(): number {
   const envVal = process.env.VOICE_MONTHLY_CHAR_CAP;
   return envVal ? parseInt(envVal, 10) || 8000 : 8000;
+}
+
+export function getDailyAudioSecCap(): number {
+  const envVal = process.env.VOICE_DAILY_AUDIO_SEC_CAP;
+  return envVal ? parseInt(envVal, 10) || 120 : 120; // 2 minutes / day
+}
+
+export function getMonthlyAudioSecCap(): number {
+  const envVal = process.env.VOICE_MONTHLY_AUDIO_SEC_CAP;
+  return envVal ? parseInt(envVal, 10) || 2400 : 2400; // 40 minutes / month
 }
 
 function todayKey(): string {
@@ -45,6 +60,8 @@ export function loadCreditGuardState(): CreditGuardState {
   let state: CreditGuardState = {
     dailyChars: 0,
     monthlyChars: 0,
+    dailyAudioSec: 0,
+    monthlyAudioSec: 0,
     lastDay: day,
     lastMonth: month,
     isQuotaExceeded: false,
@@ -57,18 +74,21 @@ export function loadCreditGuardState(): CreditGuardState {
       state = {
         dailyChars: typeof parsed.dailyChars === 'number' ? parsed.dailyChars : 0,
         monthlyChars: typeof parsed.monthlyChars === 'number' ? parsed.monthlyChars : 0,
+        dailyAudioSec: typeof parsed.dailyAudioSec === 'number' ? parsed.dailyAudioSec : 0,
+        monthlyAudioSec: typeof parsed.monthlyAudioSec === 'number' ? parsed.monthlyAudioSec : 0,
         lastDay: parsed.lastDay || day,
         lastMonth: parsed.lastMonth || month,
         isQuotaExceeded: Boolean(parsed.isQuotaExceeded),
       };
     }
   } catch {
-    // If corrupt, fall back to fresh state
+    // Fall back to clean state
   }
 
   // Handle month rollover
   if (state.lastMonth !== month) {
     state.monthlyChars = 0;
+    state.monthlyAudioSec = 0;
     state.lastMonth = month;
     state.isQuotaExceeded = false;
   }
@@ -76,8 +96,8 @@ export function loadCreditGuardState(): CreditGuardState {
   // Handle day rollover
   if (state.lastDay !== day) {
     state.dailyChars = 0;
+    state.dailyAudioSec = 0;
     state.lastDay = day;
-    // Don't reset isQuotaExceeded on day rollover if it was upstream 402, but reset daily cap
   }
 
   return state;
@@ -90,8 +110,38 @@ export function saveCreditGuardState(state: CreditGuardState): void {
     }
     fs.writeFileSync(STORAGE_FILE, JSON.stringify(state, null, 2), 'utf-8');
   } catch {
-    // Non-fatal if filesystem is readonly in special test runner
+    // Non-fatal if filesystem is restricted
   }
+
+  // If in production with Supabase configured, attempt async sync
+  if (process.env.NODE_ENV === 'production' && process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY) {
+    syncToDatabase(state).catch(() => {});
+  }
+}
+
+async function syncToDatabase(state: CreditGuardState): Promise<void> {
+  const url = process.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+  if (!url || !key) return;
+
+  await fetch(`${url}/rest/v1/credit_usage`, {
+    method: 'POST',
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates',
+    },
+    body: JSON.stringify({
+      day: state.lastDay,
+      daily_chars: state.dailyChars,
+      monthly_chars: state.monthlyChars,
+      daily_audio_sec: state.dailyAudioSec,
+      monthly_audio_sec: state.monthlyAudioSec,
+      quota_exceeded: state.isQuotaExceeded,
+      updated_at: new Date().toISOString(),
+    }),
+  }).catch(() => {});
 }
 
 export function checkCreditGuard(charCount = 0): void {
@@ -112,10 +162,35 @@ export function checkCreditGuard(charCount = 0): void {
   }
 }
 
+export function checkSttCreditGuard(audioSec = 0): void {
+  const state = loadCreditGuardState();
+  const dailyCap = getDailyAudioSecCap();
+  const monthlyCap = getMonthlyAudioSecCap();
+
+  if (state.isQuotaExceeded) {
+    throw new Error('QUOTA_EXCEEDED');
+  }
+
+  if (state.dailyAudioSec + audioSec > dailyCap) {
+    throw new Error('DAILY_AUDIO_LIMIT_EXCEEDED');
+  }
+
+  if (state.monthlyAudioSec + audioSec > monthlyCap) {
+    throw new Error('MONTHLY_AUDIO_LIMIT_EXCEEDED');
+  }
+}
+
 export function recordSynthesizedChars(charCount: number): void {
   const state = loadCreditGuardState();
   state.dailyChars += charCount;
   state.monthlyChars += charCount;
+  saveCreditGuardState(state);
+}
+
+export function recordTranscribedSeconds(seconds: number): void {
+  const state = loadCreditGuardState();
+  state.dailyAudioSec += Math.ceil(seconds);
+  state.monthlyAudioSec += Math.ceil(seconds);
   saveCreditGuardState(state);
 }
 
@@ -131,6 +206,8 @@ export function resetCreditGuardForTests(override?: Partial<CreditGuardState>): 
   const state: CreditGuardState = {
     dailyChars: 0,
     monthlyChars: 0,
+    dailyAudioSec: 0,
+    monthlyAudioSec: 0,
     lastDay: day,
     lastMonth: month,
     isQuotaExceeded: false,
@@ -144,6 +221,10 @@ export function getCreditGuardStatus(): {
   maxDailyChars: number;
   monthlyChars: number;
   maxMonthlyChars: number;
+  dailyAudioSec: number;
+  maxDailyAudioSec: number;
+  monthlyAudioSec: number;
+  maxMonthlyAudioSec: number;
   isQuotaExceeded: boolean;
 } {
   const state = loadCreditGuardState();
@@ -152,6 +233,10 @@ export function getCreditGuardStatus(): {
     maxDailyChars: getDailyCap(),
     monthlyChars: state.monthlyChars,
     maxMonthlyChars: getMonthlyCap(),
+    dailyAudioSec: state.dailyAudioSec,
+    maxDailyAudioSec: getDailyAudioSecCap(),
+    monthlyAudioSec: state.monthlyAudioSec,
+    maxMonthlyAudioSec: getMonthlyAudioSecCap(),
     isQuotaExceeded: state.isQuotaExceeded,
   };
 }

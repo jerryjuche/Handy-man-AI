@@ -8,10 +8,12 @@ import {
   synthesizeSpeech,
   transcribeAudio,
 } from './elevenlabs.ts';
+import { clearPhraseCacheForTests } from './phraseCache.ts';
 
 const ORIGINAL_KEY = process.env.ELEVENLABS_API_KEY;
 
 function useKey(key: string | undefined): void {
+  clearPhraseCacheForTests();
   if (key === undefined) {
     delete process.env.ELEVENLABS_API_KEY;
   } else {
@@ -28,6 +30,7 @@ function audioResponse(bytes = 4): Response {
 
 test.after(() => {
   useKey(ORIGINAL_KEY);
+  clearPhraseCacheForTests();
 });
 
 test('text over 3000 characters is rejected before any request', () => {

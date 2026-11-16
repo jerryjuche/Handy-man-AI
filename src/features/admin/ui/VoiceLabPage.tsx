@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, KeyRound, Lock, LogIn, Mic, Play, ShieldAlert, ShieldCheck, Square, Timer } from 'lucide-react';
+import { createClient } from '@supabase/supabase-js';
 import { Button } from '../../../shared/ui/Button';
 import { Card } from '../../../shared/ui/Card';
 import { EmptyState } from '../../../shared/ui/EmptyState';
@@ -52,7 +53,9 @@ function readErrorCode(body: unknown): string | null {
 export const VoiceLabPage: React.FC = () => {
   const [access, setAccess] = useState<AccessState>('checking');
   const [token, setToken] = useState(() => sessionStorage.getItem('voice_lab_token') || '');
-  const [authMode, setAuthMode] = useState<'bypass' | 'login' | 'token'>('bypass');
+  const [authMode, setAuthMode] = useState<'bypass' | 'login' | 'token'>(() =>
+    import.meta.env.DEV ? 'bypass' : 'login'
+  );
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
@@ -113,10 +116,20 @@ export const VoiceLabPage: React.FC = () => {
     };
   }, []);
 
-  const handleDevBypass = () => {
-    const devToken = 'dev-admin-token';
-    setToken(devToken);
-    void checkAccess(devToken);
+  const handleDevBypass = async () => {
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/voice/dev-token');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.token) {
+        setAuthError(data?.error?.message || 'Dev bypass token unavailable. Ensure ALLOW_DEV_BYPASS=1 and DEV_BYPASS_TOKEN are set.');
+        return;
+      }
+      setToken(data.token);
+      void checkAccess(data.token);
+    } catch {
+      setAuthError('Could not reach dev bypass service.');
+    }
   };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
@@ -128,22 +141,32 @@ export const VoiceLabPage: React.FC = () => {
     setLoginLoading(true);
     setAuthError(null);
     try {
-      const res = await fetch('/api/voice/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        setAuthError(data?.error?.message || 'Login failed.');
+      const capRes = await fetch('/api/voice/capabilities');
+      const capData = await capRes.json().catch(() => null);
+      const supabaseUrl = capData?.supabase?.url;
+      const supabaseAnonKey = capData?.supabase?.anonKey;
+
+      if (!supabaseUrl || !supabaseAnonKey) {
+        setAuthError('Supabase is not configured on the server.');
         return;
       }
-      if (data?.access_token) {
-        setToken(data.access_token);
-        void checkAccess(data.access_token);
+
+      // Supabase-js direct authentication in the browser
+      const supabase = createClient(supabaseUrl, supabaseAnonKey);
+      const { data, error: authErr } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+
+      if (authErr || !data.session?.access_token) {
+        setAuthError(authErr?.message || 'Authentication failed with Supabase.');
+        return;
       }
+
+      setToken(data.session.access_token);
+      void checkAccess(data.session.access_token);
     } catch {
-      setAuthError('Could not reach voice login service.');
+      setAuthError('Failed to sign in. Please verify your connection.');
     } finally {
       setLoginLoading(false);
     }
@@ -275,11 +298,13 @@ export const VoiceLabPage: React.FC = () => {
           actionLabel="Check again"
           onAction={() => void checkAccess(token)}
         />
-        <div className="mt-4 text-center">
-          <Button variant="secondary" onClick={handleDevBypass}>
-            Use Localhost Dev Bypass
-          </Button>
-        </div>
+        {import.meta.env.DEV && (
+          <div className="mt-4 text-center">
+            <Button variant="secondary" onClick={() => void handleDevBypass()}>
+              Use Localhost Dev Bypass
+            </Button>
+          </div>
+        )}
       </LabShell>
     );
   }
@@ -308,15 +333,17 @@ export const VoiceLabPage: React.FC = () => {
           </div>
 
           <div className="flex border-b border-[#E5DED0] gap-2 pb-2 text-xs font-bold">
-            <button
-              type="button"
-              onClick={() => setAuthMode('bypass')}
-              className={`px-3 py-1.5 rounded-lg ${
-                authMode === 'bypass' ? 'bg-[#0E7A4F] text-white' : 'text-[#4A5A52] hover:bg-[#FAF8F5]'
-              }`}
-            >
-              Dev Bypass (Localhost)
-            </button>
+            {import.meta.env.DEV && (
+              <button
+                type="button"
+                onClick={() => setAuthMode('bypass')}
+                className={`px-3 py-1.5 rounded-lg ${
+                  authMode === 'bypass' ? 'bg-[#0E7A4F] text-white' : 'text-[#4A5A52] hover:bg-[#FAF8F5]'
+                }`}
+              >
+                Dev Bypass (Localhost)
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setAuthMode('login')}
@@ -343,12 +370,12 @@ export const VoiceLabPage: React.FC = () => {
             </div>
           )}
 
-          {authMode === 'bypass' && (
+          {import.meta.env.DEV && authMode === 'bypass' && (
             <div className="space-y-3">
               <p className="text-xs text-[#4A5A52]">
-                In development on localhost, you can bypass the database role check with a single click. This works only when <code className="bg-[#FAF8F5] px-1 py-0.5 rounded font-mono text-[11px]">NODE_ENV=development</code> and fails closed elsewhere.
+                In development on localhost, you can bypass the database role check with a single click. This works only when <code className="bg-[#FAF8F5] px-1 py-0.5 rounded font-mono text-[11px]">ALLOW_DEV_BYPASS=1</code> and <code className="bg-[#FAF8F5] px-1 py-0.5 rounded font-mono text-[11px]">NODE_ENV=development</code>.
               </p>
-              <Button onClick={handleDevBypass} icon={<KeyRound className="w-4 h-4" />}>
+              <Button onClick={() => void handleDevBypass()} icon={<KeyRound className="w-4 h-4" />}>
                 Authenticate via Dev Bypass
               </Button>
             </div>

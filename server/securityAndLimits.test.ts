@@ -7,6 +7,7 @@ import {
   isLocalhostDevRequest,
   requireAdmin,
   verifyUser,
+  getDevBypassToken,
 } from './admin.ts';
 import {
   checkUserRateLimit,
@@ -15,115 +16,217 @@ import {
 import {
   getCreditGuardStatus,
   recordSynthesizedChars,
+  recordTranscribedSeconds,
   checkCreditGuard,
+  checkSttCreditGuard,
   markQuotaExceeded,
   resetCreditGuardForTests,
 } from './creditGuard.ts';
+import {
+  getCachedPhraseAudio,
+  cachePhraseAudio,
+  clearPhraseCacheForTests,
+} from './phraseCache.ts';
 import {
   ElevenLabsSpeechToText,
   ElevenLabsTextToSpeech,
 } from '../src/infra/ElevenLabsSpeech.ts';
 
 // -------------------------------------------------------------
-// Rate Limiter Tests
+// Rate Limiter Tests by Purpose
 // -------------------------------------------------------------
-test('Rate Limiter: allows up to 10 requests per user and blocks the 11th with retry-after', () => {
+test('Rate Limiter: lab purpose allows up to 10 requests per user and blocks the 11th', () => {
   resetRateLimitsForTests();
-  const userId = 'test-user-1';
+  const userId = 'test-user-lab';
 
   for (let i = 1; i <= 10; i++) {
-    const check = checkUserRateLimit(userId);
-    assert.equal(check.allowed, true, `Request #${i} should be allowed`);
+    const check = checkUserRateLimit(userId, 'lab');
+    assert.equal(check.allowed, true, `Lab request #${i} should be allowed`);
     assert.equal(check.remaining, 10 - i);
   }
 
-  const blocked = checkUserRateLimit(userId);
-  assert.equal(blocked.allowed, false, '11th request must be blocked');
+  const blocked = checkUserRateLimit(userId, 'lab');
+  assert.equal(blocked.allowed, false, '11th lab request must be blocked');
   assert.equal(blocked.remaining, 0);
   assert.ok(blocked.retryAfterSeconds > 0, 'Retry-after must be positive');
 
   // Other user is not affected
-  const otherUserCheck = checkUserRateLimit('test-user-2');
+  const otherUserCheck = checkUserRateLimit('test-user-other', 'lab');
   assert.equal(otherUserCheck.allowed, true);
 });
 
+test('Rate Limiter: conversation session allows ~20 requests and max 3 sessions per hour', () => {
+  resetRateLimitsForTests();
+  const userId = 'test-user-conv';
+
+  // Session 1: allows up to 20 requests
+  for (let i = 1; i <= 20; i++) {
+    const res = checkUserRateLimit(userId, 'conversation', 'session-1');
+    assert.equal(res.allowed, true, `Session 1 req #${i} should be allowed`);
+  }
+  const session1Blocked = checkUserRateLimit(userId, 'conversation', 'session-1');
+  assert.equal(session1Blocked.allowed, false, '21st req in session-1 must be blocked');
+
+  // Session 2: allowed
+  const session2Check = checkUserRateLimit(userId, 'conversation', 'session-2');
+  assert.equal(session2Check.allowed, true, 'Session 2 should be allowed');
+
+  // Session 3: allowed
+  const session3Check = checkUserRateLimit(userId, 'conversation', 'session-3');
+  assert.equal(session3Check.allowed, true, 'Session 3 should be allowed');
+
+  // Session 4: capped at 3 sessions per hour -> blocked
+  const session4Check = checkUserRateLimit(userId, 'conversation', 'session-4');
+  assert.equal(session4Check.allowed, false, '4th session in same hour must be blocked');
+  assert.ok(session4Check.retryAfterSeconds > 0);
+});
+
 // -------------------------------------------------------------
-// Credit Guard Tests
+// Credit Guard Tests: Speech Chars & Audio Seconds
 // -------------------------------------------------------------
-test('Credit Guard: persists usage to disk and enforces daily (400) & monthly (8000) caps', () => {
+test('Credit Guard: enforces character and audio second caps with disk persistence', () => {
   resetCreditGuardForTests();
   const initial = getCreditGuardStatus();
   assert.equal(initial.dailyChars, 0);
   assert.equal(initial.monthlyChars, 0);
+  assert.equal(initial.dailyAudioSec, 0);
+  assert.equal(initial.monthlyAudioSec, 0);
   assert.equal(initial.maxDailyChars, 400);
   assert.equal(initial.maxMonthlyChars, 8000);
+  assert.equal(initial.maxDailyAudioSec, 120);
+  assert.equal(initial.maxMonthlyAudioSec, 2400);
   assert.equal(initial.isQuotaExceeded, false);
 
   // Consume 350 characters
   recordSynthesizedChars(350);
-  const mid = getCreditGuardStatus();
-  assert.equal(mid.dailyChars, 350);
-  assert.equal(mid.monthlyChars, 350);
-  assert.equal(mid.isQuotaExceeded, false);
+  assert.equal(getCreditGuardStatus().dailyChars, 350);
   assert.doesNotThrow(() => checkCreditGuard(50));
 
-  // Consume 60 characters -> exceeds 400
+  // Exceed 400 characters
   recordSynthesizedChars(60);
-  const exceeded = getCreditGuardStatus();
-  assert.equal(exceeded.dailyChars, 410);
   assert.throws(() => checkCreditGuard(1), /DAILY_LIMIT_EXCEEDED/);
+
+  // STT duration checks
+  assert.doesNotThrow(() => checkSttCreditGuard(100));
+  recordTranscribedSeconds(110);
+  assert.equal(getCreditGuardStatus().dailyAudioSec, 110);
+
+  // Exceed 120 seconds daily cap
+  recordTranscribedSeconds(15);
+  assert.throws(() => checkSttCreditGuard(1), /DAILY_AUDIO_LIMIT_EXCEEDED/);
 
   // Explicit upstream quota exceeded mark
   markQuotaExceeded();
   assert.equal(getCreditGuardStatus().isQuotaExceeded, true);
   assert.throws(() => checkCreditGuard(0), /QUOTA_EXCEEDED/);
+  assert.throws(() => checkSttCreditGuard(0), /QUOTA_EXCEEDED/);
 
-  // Verify it was written to disk
+  // Verify disk persistence
   const filePath = path.resolve(process.cwd(), '.voice-lab/credit-guard.json');
   assert.ok(fs.existsSync(filePath), 'Persisted credit guard file must exist');
   const diskData = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
   assert.equal(diskData.dailyChars, 410);
+  assert.equal(diskData.dailyAudioSec, 125);
 
-  // Reset
   resetCreditGuardForTests();
 });
 
 // -------------------------------------------------------------
-// Admin & Dev Bypass Tests
+// Phrase Cache Tests
 // -------------------------------------------------------------
-test('Admin Auth: dev bypass works ONLY when NODE_ENV is development AND caller is localhost', async () => {
+test('Phrase Cache: caches audio buffer for repeated requests', () => {
+  clearPhraseCacheForTests();
+  const model = 'eleven_turbo_v2_5';
+  const language = 'en';
+  const phrase = 'Welcome to Handy Man. How can I help you today?';
+
+  // Initially not cached
+  assert.equal(getCachedPhraseAudio(model, language, phrase), null);
+
+  // Cache an audio buffer
+  const fakeAudio = Buffer.from('FAKE_MP3_AUDIO_STREAM_DATA');
+  cachePhraseAudio(model, language, phrase, fakeAudio);
+
+  // Should retrieve identical audio
+  const cached = getCachedPhraseAudio(model, language, phrase);
+  assert.ok(cached !== null);
+  assert.equal(cached.toString(), fakeAudio.toString());
+
+  // Different text is not cached
+  assert.equal(getCachedPhraseAudio(model, language, 'Different phrase'), null);
+  clearPhraseCacheForTests();
+});
+
+// -------------------------------------------------------------
+// Dev Bypass & Admin Auth Tests
+// -------------------------------------------------------------
+test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects spoofed headers', async () => {
   const origEnv = { ...process.env };
   process.env.SUPABASE_URL = 'https://mock.supabase.co';
   process.env.SUPABASE_ANON_KEY = 'mock-anon-key';
+  process.env.ALLOW_DEV_BYPASS = '1';
+  process.env.NODE_ENV = 'development';
+  process.env.DEV_BYPASS_TOKEN = 'secret-test-random-token-xyz';
 
   globalThis.fetch = (async () => {
     return new Response(JSON.stringify({ message: 'Invalid token' }), { status: 401 });
   }) as typeof fetch;
 
   try {
-    // 1. In development on localhost -> allowed
-    process.env.NODE_ENV = 'development';
-    assert.equal(isLocalhostDevRequest({ ip: '127.0.0.1' }), true);
-    assert.equal(isLocalhostDevRequest({ headers: { host: 'localhost:3000' } }), true);
+    const validBypassToken = getDevBypassToken();
+    assert.equal(validBypassToken, 'secret-test-random-token-xyz');
 
-    const user = await verifyUser('Bearer dev-admin-token', { ip: '127.0.0.1' });
+    // 1. Real loopback socket -> allowed
+    // RequestContext uses remoteAddress directly (voiceRoutes passes req.socket.remoteAddress)
+    const validCtx = { remoteAddress: '127.0.0.1' };
+    assert.equal(isLocalhostDevRequest(validCtx), true);
+
+    const user = await verifyUser(`Bearer ${validBypassToken}`, validCtx);
     assert.equal(user.id, 'dev-admin-id');
     await assert.doesNotReject(() =>
-      requireAdmin('Bearer dev-admin-token', { ip: '127.0.0.1' })
+      requireAdmin(`Bearer ${validBypassToken}`, validCtx)
     );
 
-    // 2. Caller from external IP in development -> denied (falls through to Supabase token check)
-    assert.equal(isLocalhostDevRequest({ ip: '192.168.1.100', headers: { host: 'example.com' } }), false);
+    // IPv6 loopback also accepted
+    assert.equal(isLocalhostDevRequest({ remoteAddress: '::1' }), true);
+    assert.equal(isLocalhostDevRequest({ remoteAddress: '::ffff:127.0.0.1' }), true);
+
+    // 2. Spoofed Host: localhost with external remoteAddress -> REJECTED
+    //    isLocalhostDevRequest never reads Host header, only remoteAddress
+    const spoofedCtx = { remoteAddress: '198.51.100.23' };
+    assert.equal(isLocalhostDevRequest(spoofedCtx), false);
     await assert.rejects(
-      () => requireAdmin('Bearer dev-admin-token', { ip: '192.168.1.100' }),
+      () => requireAdmin(`Bearer ${validBypassToken}`, spoofedCtx),
       (err: unknown) => err instanceof AdminCheckError && err.code === 'missing_token'
     );
 
-    // 3. In production -> strictly denied even if caller claims localhost
-    process.env.NODE_ENV = 'production';
-    assert.equal(isLocalhostDevRequest({ ip: '127.0.0.1' }), false);
+    // 3. Spoofed X-Forwarded-For: 127.0.0.1 with external socket -> REJECTED
+    //    isLocalhostDevRequest never reads X-Forwarded-For, only remoteAddress
+    const proxiedCtx = { remoteAddress: '198.51.100.23' };
+    assert.equal(isLocalhostDevRequest(proxiedCtx), false);
     await assert.rejects(
-      () => requireAdmin('Bearer dev-admin-token', { ip: '127.0.0.1' }),
+      () => requireAdmin(`Bearer ${validBypassToken}`, proxiedCtx),
+      (err: unknown) => err instanceof AdminCheckError && err.code === 'missing_token'
+    );
+
+    // 4. No remoteAddress at all -> REJECTED
+    assert.equal(isLocalhostDevRequest({}), false);
+    assert.equal(isLocalhostDevRequest(undefined), false);
+
+    // 5. ALLOW_DEV_BYPASS not '1' -> REJECTED even on localhost
+    process.env.ALLOW_DEV_BYPASS = '0';
+    assert.equal(isLocalhostDevRequest(validCtx), false);
+    await assert.rejects(
+      () => requireAdmin(`Bearer ${validBypassToken}`, validCtx),
+      (err: unknown) => err instanceof AdminCheckError
+    );
+    process.env.ALLOW_DEV_BYPASS = '1';
+
+    // 6. In production -> strictly denied even on loopback
+    process.env.NODE_ENV = 'production';
+    assert.equal(isLocalhostDevRequest(validCtx), false);
+    await assert.rejects(
+      () => requireAdmin(`Bearer ${validBypassToken}`, validCtx),
       (err: unknown) => err instanceof AdminCheckError
     );
   } finally {

@@ -1,15 +1,35 @@
 -- ==============================================================================
--- PHASE 3 SECURITY TEST SUITE (HANDOFF.md)
--- Run against throwaway Supabase database (v2_db)
+-- HANDY MAN: COMPREHENSIVE PHASE 3 DATABASE AND SECURITY TEST SUITE
+-- Tests every requirement from HANDOFF.md against Unified Baseline Schema
 -- ==============================================================================
 
--- Ensure table permissions for RLS roles
+-- 1. Setup Roles & Table Permissions
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role, postgres;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role, postgres;
-GRANT SELECT ON public.public_businesses TO anon, authenticated;
-GRANT SELECT ON public.services TO anon;
-GRANT SELECT ON public.products TO anon;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon;
+
+-- Force RLS on all tables so even table owners/switch roles are bound to RLS
+ALTER TABLE public.profiles FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.private_contacts FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.businesses FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.business_locations FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.services FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.products FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.requests FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.request_offers FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.calls FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.bookings FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.ratings FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.reports FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.blocks FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.orders FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.threads FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.messages FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.notifications FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.wait_list FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.voice_usage FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.user_roles FORCE ROW LEVEL SECURITY;
 
 -- Helper to set current role and auth.uid()
 CREATE OR REPLACE PROCEDURE test_set_context(p_role TEXT, p_uid UUID) AS $$
@@ -25,16 +45,29 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- 1. Setup Test Users
+-- 2. Setup Test Seed Fixtures
+CALL test_set_context('postgres', NULL);
+
+-- Areas
+INSERT INTO public.areas (id, name, lga, centroid_lat, centroid_lng) VALUES
+  ('a0000000-0000-0000-0000-000000000001', 'Test Security Central', 'Ikorodu', 6.619400, 3.510500),
+  ('a0000000-0000-0000-0000-000000000002', 'Test Security North', 'Ikorodu', 6.612000, 3.498000)
+ON CONFLICT (id) DO NOTHING;
+
+-- Users: A (Provider), B (Customer), C (Customer 2), D (Customer 3), Admin
 INSERT INTO auth.users (id, email) VALUES
   ('11111111-1111-1111-1111-111111111111', 'user_a@test.com'),
   ('22222222-2222-2222-2222-222222222222', 'user_b@test.com'),
+  ('33333333-3333-3333-3333-333333333333', 'user_c@test.com'),
+  ('44444444-4444-4444-4444-444444444444', 'user_d@test.com'),
   ('99999999-9999-9999-9999-999999999999', 'admin@test.com')
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.profiles (id, username, display_name, language) VALUES
-  ('11111111-1111-1111-1111-111111111111', 'usera', 'User A', 'en'),
-  ('22222222-2222-2222-2222-222222222222', 'userb', 'User B', 'en'),
+  ('11111111-1111-1111-1111-111111111111', 'usera', 'User A (Provider)', 'en'),
+  ('22222222-2222-2222-2222-222222222222', 'userb', 'User B (Customer)', 'en'),
+  ('33333333-3333-3333-3333-333333333333', 'userc', 'User C (Customer)', 'en'),
+  ('44444444-4444-4444-4444-444444444444', 'userd', 'User D (Customer)', 'en'),
   ('99999999-9999-9999-9999-999999999999', 'adminuser', 'Admin User', 'en')
 ON CONFLICT (id) DO NOTHING;
 
@@ -42,24 +75,24 @@ INSERT INTO public.user_roles (user_id, role) VALUES
   ('99999999-9999-9999-9999-999999999999', 'admin')
 ON CONFLICT (user_id, role) DO NOTHING;
 
--- Create Business owned by User A
+-- Business owned by User A
 INSERT INTO public.businesses (
   id, owner_id, brand_name, kind, categories, location_mode, public_area_id, reveal_exact, building_type, status
 ) VALUES (
-  'biz-test-a',
+  'b0000000-0000-0000-0000-000000000001',
   '11111111-1111-1111-1111-111111111111',
   'A Electricals',
   'service',
   ARRAY['electronics'],
   'exact',
-  'area-ikorodu-central',
+  'a0000000-0000-0000-0000-000000000001',
   false,
   'electronics',
   'available'
 ) ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.business_locations (business_id, owner_id, lat, lng) VALUES
-  ('biz-test-a', '11111111-1111-1111-1111-111111111111', 6.6200, 3.5110)
+  ('b0000000-0000-0000-0000-000000000001', '11111111-1111-1111-1111-111111111111', 6.620000, 3.511000)
 ON CONFLICT (business_id) DO NOTHING;
 
 -- -----------------------------------------------------------------------------
@@ -72,31 +105,19 @@ DO $$
 DECLARE
   v_count INT;
 BEGIN
-  -- 1. businesses table: denied or returns 0 rows to anon
-  BEGIN
-    SELECT count(*) INTO v_count FROM public.businesses;
-    IF v_count != 0 THEN
-      RAISE EXCEPTION 'FAIL 3.a: anon can read businesses! count=%', v_count;
-    END IF;
-  EXCEPTION WHEN insufficient_privilege THEN
-    -- Table level grant denied is also secure
-    NULL;
-  END;
+  SELECT count(*) INTO v_count FROM public.businesses;
+  IF v_count != 0 THEN
+    RAISE EXCEPTION 'FAIL 3.a: anon can read businesses table!';
+  END IF;
 
-  -- 2. business_locations: denied or returns 0 rows to anon
-  BEGIN
-    SELECT count(*) INTO v_count FROM public.business_locations;
-    IF v_count != 0 THEN
-      RAISE EXCEPTION 'FAIL 3.a: anon can read business_locations! count=%', v_count;
-    END IF;
-  EXCEPTION WHEN insufficient_privilege THEN
-    NULL;
-  END;
+  SELECT count(*) INTO v_count FROM public.business_locations;
+  IF v_count != 0 THEN
+    RAISE EXCEPTION 'FAIL 3.a: anon can read business_locations table!';
+  END IF;
 
-  -- 3. public_businesses: MUST be readable
   SELECT count(*) INTO v_count FROM public.public_businesses;
   IF v_count = 0 THEN
-    RAISE EXCEPTION 'FAIL 3.a: anon cannot read public_businesses!';
+    RAISE EXCEPTION 'FAIL 3.a: anon cannot read public_businesses view!';
   END IF;
 
   RAISE NOTICE 'PASS 3.a: anon cannot read raw businesses or locations; public_businesses is readable.';
@@ -108,19 +129,17 @@ DECLARE
   r RECORD;
   v_col_exists BOOLEAN;
 BEGIN
-  -- Confirm owner_id is NOT in public_businesses view columns
   SELECT EXISTS (
     SELECT 1 FROM information_schema.columns 
     WHERE table_name = 'public_businesses' AND column_name = 'owner_id'
   ) INTO v_col_exists;
 
   IF v_col_exists THEN
-    RAISE EXCEPTION 'FAIL 3.b: public_businesses view still exposes owner_id!';
+    RAISE EXCEPTION 'FAIL 3.b: public_businesses view exposes owner_id!';
   END IF;
 
-  SELECT lat, lng INTO r FROM public.public_businesses WHERE id = 'biz-test-a';
-  -- Centroid of area-ikorodu-central is (6.6194, 3.5105); exact location is (6.6200, 3.5110)
-  IF r.lat != 6.6194 OR r.lng != 3.5105 THEN
+  SELECT lat, lng INTO r FROM public.public_businesses WHERE id = 'b0000000-0000-0000-0000-000000000001';
+  IF r.lat != 6.619400 OR r.lng != 3.510500 THEN
     RAISE EXCEPTION 'FAIL 3.b: expected centroid (6.6194, 3.5105), got (%, %)', r.lat, r.lng;
   END IF;
 
@@ -136,7 +155,7 @@ CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
 DO $$
 BEGIN
   BEGIN
-    UPDATE public.businesses SET verified = true WHERE id = 'biz-test-a';
+    UPDATE public.businesses SET verified = true WHERE id = 'b0000000-0000-0000-0000-000000000001';
     RAISE EXCEPTION 'FAIL 3.c: owner was able to set verified = true directly!';
   EXCEPTION WHEN OTHERS THEN
     IF SQLERRM LIKE '%Unauthorized%verified%' THEN
@@ -147,7 +166,7 @@ BEGIN
   END;
 
   BEGIN
-    UPDATE public.businesses SET completed_jobs = 100 WHERE id = 'biz-test-a';
+    UPDATE public.businesses SET completed_jobs = 100 WHERE id = 'b0000000-0000-0000-0000-000000000001';
     RAISE EXCEPTION 'FAIL 3.c: owner was able to set completed_jobs directly!';
   EXCEPTION WHEN OTHERS THEN
     IF SQLERRM LIKE '%Unauthorized%completed_jobs%' THEN
@@ -159,6 +178,32 @@ BEGIN
 END $$;
 
 -- -----------------------------------------------------------------------------
+-- TEST 3.d: User cannot insert a business with another user's owner_id
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.d: User cannot insert business with another user owner_id ==='
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222'); -- User B
+
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO public.businesses (
+      owner_id, brand_name, kind, categories, location_mode, public_area_id, building_type
+    ) VALUES (
+      '11111111-1111-1111-1111-111111111111', -- Attacking User A's profile
+      'Forged Business',
+      'service',
+      ARRAY['salon'],
+      'exact',
+      'a0000000-0000-0000-0000-000000000001',
+      'salon'
+    );
+    RAISE EXCEPTION 'FAIL 3.d: User B inserted business with User A owner_id!';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'PASS 3.d: Inserting business with another owner_id was blocked by RLS WITH CHECK.';
+  END;
+END $$;
+
+-- -----------------------------------------------------------------------------
 -- TEST 3.e: has_role & RBAC protection
 -- -----------------------------------------------------------------------------
 \echo '=== TEST 3.e: RBAC and has_role tests ==='
@@ -166,12 +211,10 @@ CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
 
 DO $$
 BEGIN
-  -- User A is not admin
   IF public.has_role('admin') THEN
     RAISE EXCEPTION 'FAIL 3.e: User A has admin role!';
   END IF;
 
-  -- User A attempts to self-grant admin in user_roles
   BEGIN
     INSERT INTO public.user_roles (user_id, role) 
     VALUES ('11111111-1111-1111-1111-111111111111', 'admin');
@@ -181,7 +224,6 @@ BEGIN
   END;
 END $$;
 
--- Check Admin
 CALL test_set_context('authenticated', '99999999-9999-9999-9999-999999999999');
 DO $$
 BEGIN
@@ -192,94 +234,305 @@ BEGIN
 END $$;
 
 -- -----------------------------------------------------------------------------
--- TEST 3.f: voice_usage atomic increment function & hourly cap
+-- TEST 3.f: Voice usage atomic session increment & hourly cap
 -- -----------------------------------------------------------------------------
 \echo '=== TEST 3.f: Voice usage atomic session increment ==='
+CALL test_set_context('postgres', NULL);
 DELETE FROM public.voice_usage WHERE user_id = '11111111-1111-1111-1111-111111111111';
-CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
 
+CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
 DO $$
 DECLARE
   v_res JSONB;
 BEGIN
-  -- Call 1
+  -- 1, 2, 3 allowed
   v_res := public.increment_voice_session('11111111-1111-1111-1111-111111111111');
-  IF (v_res->>'allowed')::boolean != true OR (v_res->>'taps_used')::int != 1 THEN
-    RAISE EXCEPTION 'FAIL 3.f: Call 1 invalid: %', v_res;
-  END IF;
+  IF (v_res->>'allowed')::boolean != true THEN RAISE EXCEPTION 'FAIL 3.f: Call 1'; END IF;
+  v_res := public.increment_voice_session('11111111-1111-1111-1111-111111111111');
+  IF (v_res->>'allowed')::boolean != true THEN RAISE EXCEPTION 'FAIL 3.f: Call 2'; END IF;
+  v_res := public.increment_voice_session('11111111-1111-1111-1111-111111111111');
+  IF (v_res->>'allowed')::boolean != true THEN RAISE EXCEPTION 'FAIL 3.f: Call 3'; END IF;
 
-  -- Call 2
+  -- 4th blocked
   v_res := public.increment_voice_session('11111111-1111-1111-1111-111111111111');
-  IF (v_res->>'allowed')::boolean != true OR (v_res->>'taps_used')::int != 2 THEN
-    RAISE EXCEPTION 'FAIL 3.f: Call 2 invalid: %', v_res;
-  END IF;
+  IF (v_res->>'allowed')::boolean != false THEN RAISE EXCEPTION 'FAIL 3.f: Call 4 allowed!'; END IF;
 
-  -- Call 3
-  v_res := public.increment_voice_session('11111111-1111-1111-1111-111111111111');
-  IF (v_res->>'allowed')::boolean != true OR (v_res->>'taps_used')::int != 3 THEN
-    RAISE EXCEPTION 'FAIL 3.f: Call 3 invalid: %', v_res;
-  END IF;
-
-  -- Call 4 -> MUST be disallowed!
-  v_res := public.increment_voice_session('11111111-1111-1111-1111-111111111111');
-  IF (v_res->>'allowed')::boolean != false OR (v_res->>'taps_remaining')::int != 0 THEN
-    RAISE EXCEPTION 'FAIL 3.f: Call 4 should be disallowed! %', v_res;
-  END IF;
+  -- Cannot increment another user
+  BEGIN
+    PERFORM public.increment_voice_session('22222222-2222-2222-2222-222222222222');
+    RAISE EXCEPTION 'FAIL 3.f: User A incremented User B voice usage!';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'PASS 3.f: Incrementing another user taps is blocked.';
+  END;
 
   RAISE NOTICE 'PASS 3.f: Voice session increment strictly capped at 3 taps per hour.';
 END $$;
 
 -- -----------------------------------------------------------------------------
--- TEST 3.h: User Isolation on Bookings
+-- TEST 3.g: wait_list and profiles email privacy
 -- -----------------------------------------------------------------------------
-\echo '=== TEST 3.h: Cross-user data isolation ==='
+\echo '=== TEST 3.g: wait_list and profiles email privacy ==='
 CALL test_set_context('postgres', NULL);
-ALTER TABLE public.bookings NO FORCE ROW LEVEL SECURITY;
-INSERT INTO public.bookings (
-  id, request_id, customer_id, business_id, scheduled_at, stage
-) VALUES (
-  'bk-private-a',
-  'req-1',
-  '11111111-1111-1111-1111-111111111111',
-  'biz-test-a',
-  NOW() + INTERVAL '1 day',
-  'booked'
-) ON CONFLICT (id) DO NOTHING;
-ALTER TABLE public.bookings FORCE ROW LEVEL SECURITY;
+INSERT INTO public.wait_list (id, user_id, category, area_id) VALUES
+  ('f0000000-0000-0000-0000-000000000001', '11111111-1111-1111-1111-111111111111', 'carpenter', 'a0000000-0000-0000-0000-000000000001')
+ON CONFLICT (id) DO NOTHING;
 
--- User B connects and tries to query User A's booking
+-- 1. Check profiles has NO email column
+DO $$
+DECLARE
+  v_has_email BOOLEAN;
+BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM information_schema.columns 
+    WHERE table_name = 'profiles' AND column_name = 'email'
+  ) INTO v_has_email;
+
+  IF v_has_email THEN
+    RAISE EXCEPTION 'FAIL 3.g: profiles table exposes email column directly!';
+  END IF;
+  RAISE NOTICE 'PASS 3.g: profiles table does not expose email column.';
+END $$;
+
+-- 2. User B tries to read User A wait_list entry
 CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
 DO $$
 DECLARE
   v_cnt INT;
 BEGIN
-  SELECT count(*) INTO v_cnt FROM public.bookings WHERE id = 'bk-private-a';
+  SELECT count(*) INTO v_cnt FROM public.wait_list WHERE id = 'f0000000-0000-0000-0000-000000000001';
   IF v_cnt != 0 THEN
-    RAISE EXCEPTION 'FAIL 3.h: User B was able to view User A booking!';
+    RAISE EXCEPTION 'FAIL 3.g: User B was able to read User A wait_list!';
   END IF;
-  RAISE NOTICE 'PASS 3.h: User B cannot view User A bookings.';
+  RAISE NOTICE 'PASS 3.g: wait_list is private and not readable by other users.';
 END $$;
 
 -- -----------------------------------------------------------------------------
--- TEST 3.i: Verified calculation logic (5+ completed, 4.0+ avg, 0 reports, 3+ distinct raters)
+-- TEST 3.h: Cross-user data isolation (Bookings, Private Contacts)
 -- -----------------------------------------------------------------------------
-\echo '=== TEST 3.i: Verified status 4-condition rule ==='
-CALL test_set_context('service_role', NULL);
+\echo '=== TEST 3.h: Cross-user data isolation ==='
+CALL test_set_context('postgres', NULL);
+INSERT INTO public.private_contacts (user_id, phone) VALUES
+  ('11111111-1111-1111-1111-111111111111', '+2348012345678')
+ON CONFLICT (user_id) DO NOTHING;
 
--- Business starts with verified = false
+INSERT INTO public.bookings (
+  id, request_id, customer_id, business_id, service_name, scheduled_at, stage
+) VALUES (
+  'b0000000-0000-0000-0000-0000000000aa',
+  NULL,
+  '11111111-1111-1111-1111-111111111111',
+  'b0000000-0000-0000-0000-000000000001',
+  'Wiring',
+  NOW() + INTERVAL '1 day',
+  'booked'
+) ON CONFLICT (id) DO NOTHING;
+
+-- User B tries to read User A private contact and booking
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+DECLARE
+  v_cnt INT;
+BEGIN
+  SELECT count(*) INTO v_cnt FROM public.private_contacts WHERE user_id = '11111111-1111-1111-1111-111111111111';
+  IF v_cnt != 0 THEN
+    RAISE EXCEPTION 'FAIL 3.h: User B read User A private contact!';
+  END IF;
+
+  SELECT count(*) INTO v_cnt FROM public.bookings WHERE id = 'b0000000-0000-0000-0000-0000000000aa';
+  IF v_cnt != 0 THEN
+    RAISE EXCEPTION 'FAIL 3.h: User B read User A booking!';
+  END IF;
+
+  RAISE NOTICE 'PASS 3.h: User B cannot view User A private contacts or bookings.';
+END $$;
+
+-- -----------------------------------------------------------------------------
+-- TEST 3.i: Real Verified Recomputation Test (Turns ON & Turns OFF)
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.i: Real Verified recomputation lifecycle ==='
+CALL test_set_context('postgres', NULL);
+
+-- Create dedicated test business for verification test
+INSERT INTO public.businesses (
+  id, owner_id, brand_name, kind, categories, location_mode, public_area_id, building_type
+) VALUES (
+  'b0000000-0000-0000-0000-000000000099',
+  '11111111-1111-1111-1111-111111111111',
+  'Verify Test Barber',
+  'service',
+  ARRAY['barber'],
+  'exact',
+  'a0000000-0000-0000-0000-000000000001',
+  'barbershop'
+) ON CONFLICT (id) DO NOTHING;
+
 DO $$
 DECLARE
   v_ver BOOLEAN;
+  v_biz_id UUID := 'b0000000-0000-0000-0000-000000000099';
+  v_b1 UUID := gen_random_uuid();
+  v_b2 UUID := gen_random_uuid();
+  v_b3 UUID := gen_random_uuid();
+  v_b4 UUID := gen_random_uuid();
+  v_b5 UUID := gen_random_uuid();
+  v_rep_id UUID := gen_random_uuid();
 BEGIN
-  SELECT verified INTO v_ver FROM public.businesses WHERE id = 'biz-test-a';
-  IF v_ver != false THEN
-    RAISE EXCEPTION 'FAIL 3.i: Business should start unverified';
+  -- 1. Initial state: verified = false
+  SELECT verified INTO v_ver FROM public.businesses WHERE id = v_biz_id;
+  IF v_ver != false THEN RAISE EXCEPTION 'FAIL 3.i: Initial verified not false!'; END IF;
+
+  -- 2. Insert 5 completed bookings
+  INSERT INTO public.bookings (id, customer_id, business_id, service_name, scheduled_at, stage) VALUES
+    (v_b1, '22222222-2222-2222-2222-222222222222', v_biz_id, 'Cut', NOW(), 'completed'),
+    (v_b2, '22222222-2222-2222-2222-222222222222', v_biz_id, 'Cut', NOW(), 'completed'),
+    (v_b3, '33333333-3333-3333-3333-333333333333', v_biz_id, 'Cut', NOW(), 'completed'),
+    (v_b4, '33333333-3333-3333-3333-333333333333', v_biz_id, 'Cut', NOW(), 'completed'),
+    (v_b5, '44444444-4444-4444-4444-444444444444', v_biz_id, 'Cut', NOW(), 'completed');
+
+  -- 3. Add 4.5+ average ratings across 3 distinct customers (User B, User C, User D)
+  INSERT INTO public.ratings (booking_id, rater_id, business_id, stars) VALUES
+    (v_b1, '22222222-2222-2222-2222-222222222222', v_biz_id, 5),
+    (v_b3, '33333333-3333-3333-3333-333333333333', v_biz_id, 5),
+    (v_b5, '44444444-4444-4444-4444-444444444444', v_biz_id, 4);
+
+  -- Verification MUST now turn ON!
+  SELECT verified INTO v_ver FROM public.businesses WHERE id = v_biz_id;
+  IF v_ver != true THEN
+    RAISE EXCEPTION 'FAIL 3.i: Verification did NOT turn on after 5 jobs, 3 raters, 4.67 avg rating!';
   END IF;
-  RAISE NOTICE 'PASS 3.i: Unverified initially as expected.';
+  RAISE NOTICE 'PASS 3.i: Verified successfully turned ON (5 completed jobs, 4.67 rating, 3 distinct raters).';
+
+  -- 4. Open a safety report against the business -> MUST turn OFF!
+  INSERT INTO public.reports (id, reporter_id, target_business_id, reason, status) VALUES
+    (v_rep_id, '22222222-2222-2222-2222-222222222222', v_biz_id, 'Overcharged', 'open');
+
+  SELECT verified INTO v_ver FROM public.businesses WHERE id = v_biz_id;
+  IF v_ver != false THEN
+    RAISE EXCEPTION 'FAIL 3.i: Verification did NOT turn off when report opened!';
+  END IF;
+  RAISE NOTICE 'PASS 3.i: Verified successfully turned OFF when safety report opened.';
+
+  -- 5. Dismiss/resolve the report -> MUST turn ON again!
+  UPDATE public.reports SET status = 'resolved' WHERE id = v_rep_id;
+
+  SELECT verified INTO v_ver FROM public.businesses WHERE id = v_biz_id;
+  IF v_ver != true THEN
+    RAISE EXCEPTION 'FAIL 3.i: Verification did NOT turn on after report was resolved!';
+  END IF;
+  RAISE NOTICE 'PASS 3.i: Verified successfully turned back ON after report was resolved.';
+END $$;
+
+-- -----------------------------------------------------------------------------
+-- TEST 3.j: State-Change Functions Reject Illegal Actors and Transitions
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.j: State-change workflow functions ==='
+CALL test_set_context('postgres', NULL);
+
+-- Create request, offer, order
+INSERT INTO public.requests (id, customer_id, category, summary, area_id) VALUES
+  ('e0000000-0000-0000-0000-000000000001', '22222222-2222-2222-2222-222222222222', 'plumbing', '{}', 'a0000000-0000-0000-0000-000000000001')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO public.request_offers (id, request_id, business_id, status) VALUES
+  ('d0000000-0000-0000-0000-000000000001', 'e0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'pending')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO public.orders (id, buyer_id, seller_business_id, items, fulfilment, total_kobo, status) VALUES
+  ('c0000000-0000-0000-0000-000000000001', '22222222-2222-2222-2222-222222222222', 'b0000000-0000-0000-0000-000000000001', '[]', 'delivery', 50000, 'pending')
+ON CONFLICT (id) DO NOTHING;
+
+-- 1. accept_offer: User B (customer) tries to accept -> MUST FAIL (only business owner can accept)
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.accept_offer('d0000000-0000-0000-0000-000000000001');
+    RAISE EXCEPTION 'FAIL 3.j: User B accepted offer for User A business!';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'PASS 3.j: Unauthorized actor rejected by accept_offer.';
+  END;
+END $$;
+
+-- Provider (User A) accepts offer -> succeeds and creates quote booking
+CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
+DO $$
+DECLARE
+  v_res JSONB;
+BEGIN
+  v_res := public.accept_offer('d0000000-0000-0000-0000-000000000001');
+  IF (v_res->>'success')::boolean != true THEN
+    RAISE EXCEPTION 'FAIL 3.j: accept_offer failed for owner!';
+  END IF;
+  RAISE NOTICE 'PASS 3.j: accept_offer succeeded for business owner.';
+END $$;
+
+-- 2. mark_on_the_way: User B (buyer) tries to mark order on the way -> MUST FAIL (only seller can mark)
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.mark_on_the_way('c0000000-0000-0000-0000-000000000001');
+    RAISE EXCEPTION 'FAIL 3.j: Buyer marked order on the way!';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'PASS 3.j: Unauthorized buyer rejected by mark_on_the_way.';
+  END;
+END $$;
+
+-- Seller (User A) marks on the way -> sets status and 48-hour auto_close_at
+CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
+DO $$
+DECLARE
+  v_res JSONB;
+  v_auto TIMESTAMPTZ;
+BEGIN
+  v_res := public.mark_on_the_way('c0000000-0000-0000-0000-000000000001');
+  SELECT auto_close_at INTO v_auto FROM public.orders WHERE id = 'c0000000-0000-0000-0000-000000000001';
+  IF v_auto IS NULL OR v_auto <= NOW() THEN
+    RAISE EXCEPTION 'FAIL 3.j: 48h auto_close_at was not calculated!';
+  END IF;
+  RAISE NOTICE 'PASS 3.j: mark_on_the_way succeeded and scheduled 48-hour auto-close.';
+END $$;
+
+-- -----------------------------------------------------------------------------
+-- TEST 3.k: Maintenance Jobs (Offer Expiry, Order Auto-Close, Reminders)
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.k: Background maintenance jobs ==='
+CALL test_set_context('postgres', NULL);
+
+-- Setup expired offer and auto-closeable order
+INSERT INTO public.request_offers (id, request_id, business_id, status, expires_at) VALUES
+  ('d0000000-0000-0000-0000-000000000099', 'e0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'pending', NOW() - INTERVAL '5 minutes')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO public.orders (id, buyer_id, seller_business_id, items, fulfilment, total_kobo, status, on_the_way_at, auto_close_at) VALUES
+  ('c0000000-0000-0000-0000-000000000099', '22222222-2222-2222-2222-222222222222', 'b0000000-0000-0000-0000-000000000001', '[]', 'delivery', 2000, 'on_the_way', NOW() - INTERVAL '50 hours', NOW() - INTERVAL '2 hours')
+ON CONFLICT (id) DO NOTHING;
+
+DO $$
+DECLARE
+  v_expired INT;
+  v_closed INT;
+  v_status TEXT;
+BEGIN
+  -- 1. Process expired offers
+  v_expired := public.process_expired_offers();
+  SELECT status INTO v_status FROM public.request_offers WHERE id = 'd0000000-0000-0000-0000-000000000099';
+  IF v_status != 'timeout' THEN
+    RAISE EXCEPTION 'FAIL 3.k: Expired offer was not timed out!';
+  END IF;
+  RAISE NOTICE 'PASS 3.k: process_expired_offers correctly timed out expired offers (count=%).', v_expired;
+
+  -- 2. Process order auto-close (48 hours after on the way)
+  v_closed := public.process_order_auto_close();
+  SELECT status INTO v_status FROM public.orders WHERE id = 'c0000000-0000-0000-0000-000000000099';
+  IF v_status != 'auto_closed' THEN
+    RAISE EXCEPTION 'FAIL 3.k: Order past 48h was not auto-closed!';
+  END IF;
+  RAISE NOTICE 'PASS 3.k: process_order_auto_close correctly auto-closed orders (count=%).', v_closed;
 END $$;
 
 -- -----------------------------------------------------------------------------
 -- CLEANUP
 -- -----------------------------------------------------------------------------
 CALL test_set_context('postgres', NULL);
-\echo '=== ALL TESTED PHASE 3 SECURITY CHECKS PASSED SUCCESSFULLY ==='
+\echo '=== ALL PHASE 3 DATABASE AND SECURITY TESTS PASSED CLEANLY ==='

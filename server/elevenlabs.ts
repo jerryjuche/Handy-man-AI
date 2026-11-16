@@ -2,9 +2,12 @@ import { z } from 'zod';
 import { ElevenLabsClient } from '@elevenlabs/elevenlabs-js';
 import {
   checkCreditGuard,
+  checkSttCreditGuard,
   markQuotaExceeded,
   recordSynthesizedChars,
+  recordTranscribedSeconds,
 } from './creditGuard';
+import { getCachedAudio, saveCachedAudio } from './phraseCache';
 import {
   ELEVENLABS_STT_MODEL,
   ELEVENLABS_TTS_MODEL,
@@ -162,6 +165,35 @@ export interface SynthesizedSpeech {
 }
 
 export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSpeech> {
+  if (!isTtsSupported(input.language)) {
+    throw new VoiceError(
+      'unsupported_language',
+      422,
+      speechSupportReason('tts', input.language) || 'This language is not supported.'
+    );
+  }
+
+  // Eleven v3 does not list Yoruba (only 74 languages). Eleven v4 added Yoruba.
+  // Igbo is synthesized using Eleven v4 without language_code (experimental).
+  const modelId =
+    input.language === 'yo' || input.language === 'ig'
+      ? 'eleven_v4'
+      : ELEVENLABS_TTS_MODEL;
+
+  // Verify configuration first
+  apiKey();
+
+  // 1. Check Phrase Cache: reuse stored audio for repeated phrases (saves credits & latency)
+  const cached = getCachedAudio(input.text, input.language, modelId);
+  if (cached) {
+    return {
+      audio: cached,
+      contentType: 'audio/mpeg',
+      model: modelId,
+    };
+  }
+
+  // 2. Enforce Credit Guard
   try {
     checkCreditGuard(input.text.length);
   } catch {
@@ -172,27 +204,12 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
     );
   }
 
-  if (!isTtsSupported(input.language)) {
-    throw new VoiceError(
-      'unsupported_language',
-      422,
-      speechSupportReason('tts', input.language) || 'This language is not supported.'
-    );
-  }
-
   const languageCode = TTS_LANGUAGE_CODE[input.language];
 
   const voiceId = (process.env.ELEVENLABS_VOICE_ID || DEFAULT_VOICE_ID).trim();
   const url = `${apiBase()}/v1/text-to-speech/${encodeURIComponent(
     voiceId
   )}?output_format=mp3_44100_128`;
-
-  // Eleven v3 does not list Yoruba (only 74 languages). Eleven v4 added Yoruba.
-  // Igbo is synthesized using Eleven v4 without language_code (experimental).
-  const modelId =
-    input.language === 'yo' || input.language === 'ig'
-      ? 'eleven_v4'
-      : ELEVENLABS_TTS_MODEL;
 
   const bodyPayload: Record<string, unknown> = {
     text: input.text,
@@ -230,6 +247,7 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
   }
 
   recordSynthesizedChars(input.text.length);
+  saveCachedAudio(input.text, input.language, modelId, audio);
 
   return {
     audio,
@@ -276,6 +294,17 @@ export async function transcribeAudio(input: SttRequest): Promise<TranscriptionR
     );
   }
 
+  const audioSec = input.durationMs / 1000;
+  try {
+    checkSttCreditGuard(audioSec);
+  } catch {
+    throw new VoiceError(
+      'quota_exceeded',
+      402,
+      'Global audio transcription credit guard triggered. Falling back to browser speech.'
+    );
+  }
+
   const form = new FormData();
   form.append('file', new Blob([audio], { type: input.mimeType }), 'utterance');
   form.append('model_id', ELEVENLABS_STT_MODEL);
@@ -314,6 +343,8 @@ export async function transcribeAudio(input: SttRequest): Promise<TranscriptionR
       'The voice service returned an unreadable response.'
     );
   }
+
+  recordTranscribedSeconds(audioSec);
 
   return {
     text: parsed.data.text,

@@ -1,6 +1,12 @@
 import { Router, Request, Response } from 'express';
-import { AdminCheckError, requireAdmin, verifyUser, supabaseConfig } from './admin';
-import { checkUserRateLimit } from './rateLimiter';
+import {
+  AdminCheckError,
+  getDevBypassToken,
+  isLocalhostDevRequest,
+  requireAdmin,
+  verifyUser,
+} from './admin';
+import { checkUserRateLimit, RateLimitPurpose } from './rateLimiter';
 import { getCreditGuardStatus } from './creditGuard';
 import {
   MAX_AUDIO_BYTES,
@@ -36,46 +42,19 @@ function sendError(res: Response, error: unknown): void {
   });
 }
 
-// Minimal Supabase email sign-in endpoint for Voice Lab (dev/admin use only)
-voiceRouter.post('/login', async (req: Request, res: Response) => {
-  try {
-    const { email, password } = req.body || {};
-    if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
-      res.status(400).json({ error: { code: 'invalid_input', message: 'Email and password are required.' } });
-      return;
-    }
-
-    const { url, anonKey } = supabaseConfig();
-    const tokenResponse = await fetch(`${url}/auth/v1/token?grant_type=password`, {
-      method: 'POST',
-      headers: {
-        apikey: anonKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ email, password }),
-    });
-
-    const data = await tokenResponse.json();
-    if (!tokenResponse.ok) {
-      res.status(tokenResponse.status).json({
-        error: {
-          code: 'auth_failed',
-          message: data?.error_description || data?.msg || 'Authentication failed with Supabase.',
-        },
-      });
-      return;
-    }
-
-    res.json({
-      access_token: data.access_token,
-      user: {
-        id: data.user?.id,
-        email: data.user?.email,
-      },
-    });
-  } catch (error) {
-    sendError(res, error);
+// Dev-only endpoint to get random dev bypass token from env on localhost
+voiceRouter.get('/dev-token', (req: Request, res: Response) => {
+  const isDev = isLocalhostDevRequest({ remoteAddress: req.socket?.remoteAddress });
+  if (!isDev) {
+    res.status(403).json({ error: { code: 'forbidden', message: 'Dev bypass is restricted to localhost.' } });
+    return;
   }
+  const token = getDevBypassToken();
+  if (!token) {
+    res.status(503).json({ error: { code: 'not_configured', message: 'DEV_BYPASS_TOKEN is not set in env.' } });
+    return;
+  }
+  res.json({ token });
 });
 
 // Which pairs the configured models can actually handle + credit guard status
@@ -86,32 +65,41 @@ voiceRouter.get('/capabilities', (_req: Request, res: Response) => {
     tts: { model: ELEVENLABS_TTS_MODEL, languages: TTS_LANGUAGE_SUPPORT },
     stt: { model: ELEVENLABS_STT_MODEL, languages: STT_LANGUAGE_SUPPORT },
     creditGuard: creditStatus,
+    supabase: {
+      url: process.env.SUPABASE_URL || null,
+      anonKey: process.env.SUPABASE_ANON_KEY || null,
+    },
   });
 });
 
 voiceRouter.get('/admin-check', async (req: Request, res: Response) => {
   try {
-    await requireAdmin(req.headers.authorization, { ip: req.ip, headers: req.headers });
+    await requireAdmin(req.headers.authorization, { remoteAddress: req.socket?.remoteAddress });
     res.json({ admin: true });
   } catch (error) {
     sendError(res, error);
   }
 });
 
-// Middleware to authenticate user and enforce per-user rate limit
-async function authenticateAndRateLimit(req: Request, res: Response): Promise<string | null> {
+// Middleware to authenticate user and enforce rate limit by purpose (lab vs conversation)
+async function authenticateAndRateLimit(
+  req: Request,
+  res: Response,
+  purpose: RateLimitPurpose = 'lab'
+): Promise<string | null> {
   const authHeader = req.headers.authorization;
   let userId: string;
 
   try {
-    const user = await verifyUser(authHeader, { ip: req.ip, headers: req.headers });
+    const user = await verifyUser(authHeader, { remoteAddress: req.socket?.remoteAddress });
     userId = user.id;
   } catch (err) {
     sendError(res, err);
     return null;
   }
 
-  const rateCheck = checkUserRateLimit(userId);
+  const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+  const rateCheck = checkUserRateLimit(userId, purpose, sessionId);
   if (!rateCheck.allowed) {
     res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
     sendError(
@@ -119,7 +107,8 @@ async function authenticateAndRateLimit(req: Request, res: Response): Promise<st
       new VoiceError(
         'rate_limited',
         429,
-        `Voice rate limit exceeded. Please wait ${rateCheck.retryAfterSeconds}s before retrying.`
+        rateCheck.errorReason ||
+          `Voice rate limit exceeded. Please wait ${rateCheck.retryAfterSeconds}s before retrying.`
       )
     );
     return null;
@@ -129,7 +118,8 @@ async function authenticateAndRateLimit(req: Request, res: Response): Promise<st
 }
 
 voiceRouter.post('/tts', async (req: Request, res: Response) => {
-  const userId = await authenticateAndRateLimit(req, res);
+  const purpose: RateLimitPurpose = req.body?.purpose === 'conversation' ? 'conversation' : 'lab';
+  const userId = await authenticateAndRateLimit(req, res, purpose);
   if (!userId) return;
 
   const parsed = TtsRequestSchema.safeParse(req.body);
@@ -157,7 +147,8 @@ voiceRouter.post('/tts', async (req: Request, res: Response) => {
 });
 
 voiceRouter.post('/stt', async (req: Request, res: Response) => {
-  const userId = await authenticateAndRateLimit(req, res);
+  const purpose: RateLimitPurpose = req.body?.purpose === 'conversation' ? 'conversation' : 'lab';
+  const userId = await authenticateAndRateLimit(req, res, purpose);
   if (!userId) return;
 
   const rawBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';

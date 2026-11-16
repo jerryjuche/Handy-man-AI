@@ -19,8 +19,7 @@ export class AdminCheckError extends Error {
 }
 
 export interface RequestContext {
-  ip?: string;
-  headers?: Record<string, string | string[] | undefined>;
+  remoteAddress?: string;
 }
 
 // User schema from Supabase Auth:
@@ -60,34 +59,38 @@ export function supabaseConfig(): { url: string; anonKey: string } {
 
 /**
  * Checks whether a request qualifies for the dev-only local bypass.
- * STRICT: Only when NODE_ENV === 'development' AND request is originating from localhost.
- * Fails closed in production or across networks.
+ * STRICT:
+ * 1. ALLOW_DEV_BYPASS=1
+ * 2. NODE_ENV=development
+ * 3. Uses ONLY socket remoteAddress (strictly loopback 127.0.0.1, ::1, ::ffff:127.0.0.1)
+ * Never reads Host or X-Forwarded-For headers to prevent spoofing.
  */
 export function isLocalhostDevRequest(context?: RequestContext): boolean {
+  if (process.env.ALLOW_DEV_BYPASS !== '1') {
+    return false;
+  }
   if (process.env.NODE_ENV !== 'development') {
     return false;
   }
-  if (!context) {
+  if (!context?.remoteAddress) {
     return false;
   }
 
-  const ip = context.ip || '';
-  const isLocalIp =
-    ip === '127.0.0.1' ||
-    ip === '::1' ||
-    ip === '::ffff:127.0.0.1' ||
-    ip === 'localhost';
+  const addr = context.remoteAddress;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
 
-  const hostHeader = context.headers?.host;
-  const hostStr = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader || '';
-  const isLocalHost = hostStr.startsWith('localhost:') || hostStr.startsWith('127.0.0.1:') || hostStr === 'localhost';
-
-  return isLocalIp || isLocalHost;
+export function getDevBypassToken(): string | null {
+  const token = process.env.DEV_BYPASS_TOKEN;
+  if (!token || token.trim().length === 0) {
+    return null;
+  }
+  return token.trim();
 }
 
 /**
  * Validates caller identity:
- * - In local development: accepts dev-admin-token if requested from localhost.
+ * - In local development: accepts random DEV_BYPASS_TOKEN if requested from localhost socket.
  * - Otherwise: validates JWT with Supabase Auth (/auth/v1/user).
  */
 export async function verifyUser(
@@ -99,8 +102,9 @@ export async function verifyUser(
     throw new AdminCheckError('missing_token', 401, 'Sign-in is required to use voice services.');
   }
 
-  // Dev-only bypass for localhost during development
-  if (token === 'dev-admin-token' && isLocalhostDevRequest(context)) {
+  // Dev-only bypass for localhost during development using random DEV_BYPASS_TOKEN from env
+  const devToken = getDevBypassToken();
+  if (devToken && token === devToken && isLocalhostDevRequest(context)) {
     return { id: 'dev-admin-id', email: 'dev-admin@localhost' };
   }
 
@@ -129,7 +133,7 @@ export async function verifyUser(
 /**
  * Enforces admin authorization.
  * Strict rules:
- * 1. Dev-only localhost bypass ('dev-admin-token') when in development.
+ * 1. Dev-only localhost bypass (DEV_BYPASS_TOKEN) when ALLOW_DEV_BYPASS=1 and NODE_ENV=development.
  * 2. Supabase Auth app_metadata (set only by server/service role, NOT client user_metadata).
  * 3. Security definer public.has_role(role) RPC.
  * 4. public.user_roles table.
@@ -145,7 +149,8 @@ export async function requireAdmin(
   }
 
   // Check 1: Dev-only localhost bypass
-  if (token === 'dev-admin-token' && isLocalhostDevRequest(context)) {
+  const devToken = getDevBypassToken();
+  if (devToken && token === devToken && isLocalhostDevRequest(context)) {
     return;
   }
 
