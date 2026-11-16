@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { ElevenLabsClient } from '@elevenlabs/elevenlabs-js';
 import {
+  checkCreditGuard,
+  markQuotaExceeded,
+  recordSynthesizedChars,
+} from './creditGuard';
+import {
   ELEVENLABS_STT_MODEL,
   ELEVENLABS_TTS_MODEL,
   STT_LANGUAGE_CODE,
@@ -44,10 +49,13 @@ export type SttRequest = z.infer<typeof SttRequestSchema>;
 export type VoiceErrorCode =
   | 'invalid_input'
   | 'forbidden'
+  | 'unauthorized'
   | 'not_configured'
   | 'unsupported_language'
   | 'audio_too_large'
   | 'audio_too_long'
+  | 'quota_exceeded'
+  | 'rate_limited'
   | 'upstream_rate_limited'
   | 'upstream_error'
   | 'network_error';
@@ -115,6 +123,15 @@ async function callElevenLabs(
       );
     }
 
+    if (response.status === 402) {
+      markQuotaExceeded();
+      throw new VoiceError(
+        'quota_exceeded',
+        402,
+        'ElevenLabs quota exceeded. Please switch to browser speech fallback.'
+      );
+    }
+
     if (response.status === 429 && attempt < attempts - 1) {
       await sleep(400 * 2 ** attempt);
       continue;
@@ -145,6 +162,16 @@ export interface SynthesizedSpeech {
 }
 
 export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSpeech> {
+  try {
+    checkCreditGuard(input.text.length);
+  } catch {
+    throw new VoiceError(
+      'quota_exceeded',
+      402,
+      'Global credit guard triggered. Falling back to browser speech.'
+    );
+  }
+
   if (!isTtsSupported(input.language)) {
     throw new VoiceError(
       'unsupported_language',
@@ -200,6 +227,8 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
       'The voice service returned no audio.'
     );
   }
+
+  recordSynthesizedChars(input.text.length);
 
   return {
     audio,

@@ -36,7 +36,7 @@ const LANGUAGE_LABELS: Record<SpeechLanguage, string> = {
   ig: 'Igbo',
 };
 
-type AccessState = 'checking' | 'ready' | 'denied' | 'unconfigured' | 'error';
+type AccessState = 'checking' | 'ready' | 'denied' | 'unconfigured' | 'schema_missing' | 'error';
 
 interface ApiErrorBody {
   error?: { code?: string; message?: string };
@@ -80,6 +80,7 @@ export const VoiceLabPage: React.FC = () => {
       }
       const code = readErrorCode(body);
       if (code === 'not_configured') setAccess('unconfigured');
+      else if (code === 'schema_missing') setAccess('schema_missing');
       else if (code === 'missing_token' || code === 'not_admin') setAccess('denied');
       else setAccess('error');
     } catch {
@@ -125,7 +126,7 @@ export const VoiceLabPage: React.FC = () => {
     const started = performance.now();
     try {
       const speaker = new ElevenLabsTextToSpeech();
-      await speaker.speak(text, language);
+      await speaker.speak(text, language, token);
       setTtsMs(Math.round(performance.now() - started));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t.serverOffline);
@@ -140,7 +141,7 @@ export const VoiceLabPage: React.FC = () => {
     const started = performance.now();
     try {
       const transcriber = new ElevenLabsSpeechToText();
-      const result = await transcriber.transcribe(blob, language, durationMs);
+      const result = await transcriber.transcribe(blob, language, durationMs, token);
       setTranscript(result);
       setSttMs(Math.round(performance.now() - started));
     } catch (cause) {
@@ -211,6 +212,20 @@ export const VoiceLabPage: React.FC = () => {
           icon={<ShieldCheck className="w-6 h-6" />}
           title={t.unconfiguredTitle}
           description={t.unconfiguredBody}
+        />
+      </LabShell>
+    );
+  }
+
+  if (access === 'schema_missing') {
+    return (
+      <LabShell>
+        <EmptyState
+          icon={<ShieldCheck className="w-6 h-6" />}
+          title="Database migration required"
+          description="The user_roles and profiles tables do not exist in your Supabase project yet. Please run supabase_migration_v3_user_roles.sql in your Supabase SQL Editor, then try again."
+          actionLabel="Check again"
+          onAction={() => void checkAccess(token)}
         />
       </LabShell>
     );

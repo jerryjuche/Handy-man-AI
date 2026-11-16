@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
-import { AdminCheckError, requireAdmin } from './admin';
+import { AdminCheckError, requireAdmin, verifyUser } from './admin';
+import { checkUserRateLimit } from './rateLimiter';
+import { getCreditGuardStatus } from './creditGuard';
 import {
   MAX_AUDIO_BYTES,
   MAX_TTS_CHARACTERS,
@@ -34,12 +36,14 @@ function sendError(res: Response, error: unknown): void {
   });
 }
 
-// Which pairs the configured models can actually handle.
+// Which pairs the configured models can actually handle + credit guard status
 voiceRouter.get('/capabilities', (_req: Request, res: Response) => {
+  const creditStatus = getCreditGuardStatus();
   res.json({
     configured: isVoiceConfigured(),
     tts: { model: ELEVENLABS_TTS_MODEL, languages: TTS_LANGUAGE_SUPPORT },
     stt: { model: ELEVENLABS_STT_MODEL, languages: STT_LANGUAGE_SUPPORT },
+    creditGuard: creditStatus,
   });
 });
 
@@ -52,7 +56,40 @@ voiceRouter.get('/admin-check', async (req: Request, res: Response) => {
   }
 });
 
+// Middleware to authenticate user and enforce per-user rate limit
+async function authenticateAndRateLimit(req: Request, res: Response): Promise<string | null> {
+  const authHeader = req.headers.authorization;
+  let userId: string;
+
+  try {
+    const user = await verifyUser(authHeader);
+    userId = user.id;
+  } catch (err) {
+    sendError(res, err);
+    return null;
+  }
+
+  const rateCheck = checkUserRateLimit(userId);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+    sendError(
+      res,
+      new VoiceError(
+        'rate_limited',
+        429,
+        `Voice rate limit exceeded. Please wait ${rateCheck.retryAfterSeconds}s before retrying.`
+      )
+    );
+    return null;
+  }
+
+  return userId;
+}
+
 voiceRouter.post('/tts', async (req: Request, res: Response) => {
+  const userId = await authenticateAndRateLimit(req, res);
+  if (!userId) return;
+
   const parsed = TtsRequestSchema.safeParse(req.body);
   if (!parsed.success) {
     sendError(
@@ -78,6 +115,9 @@ voiceRouter.post('/tts', async (req: Request, res: Response) => {
 });
 
 voiceRouter.post('/stt', async (req: Request, res: Response) => {
+  const userId = await authenticateAndRateLimit(req, res);
+  if (!userId) return;
+
   const rawBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
   if (rawBase64.length > Math.ceil((MAX_AUDIO_BYTES * 4) / 3) + 8) {
     sendError(res, new VoiceError('audio_too_large', 413, 'Audio must be 5 MB or smaller.'));

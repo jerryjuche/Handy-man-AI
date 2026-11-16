@@ -1,4 +1,4 @@
-import { SpeechLanguage, TextToSpeechPort } from '../core/ports';
+import { SpeechLanguage, SpeechToTextPort, TextToSpeechPort } from '../core/ports';
 
 const BCP47: Record<SpeechLanguage, string> = {
   en: 'en-NG',
@@ -10,7 +10,7 @@ const BCP47: Record<SpeechLanguage, string> = {
 
 /**
  * Fallback text-to-speech that runs in the browser. It is used only when the
- * server has no ElevenLabs key, so the app still speaks during local work.
+ * server has no ElevenLabs key, or on 402/429 rate limit/quota fallback.
  */
 export class BrowserTextToSpeech implements TextToSpeechPort {
   async speak(text: string, languageHint: SpeechLanguage): Promise<void> {
@@ -35,5 +35,20 @@ export class BrowserTextToSpeech implements TextToSpeechPort {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+  }
+}
+
+/**
+ * Fallback speech-to-text that runs in the browser or acts as a safe null-object fallback.
+ */
+export class BrowserSpeechToText implements SpeechToTextPort {
+  async transcribe(
+    _audioBlob: Blob,
+    _languageHint: SpeechLanguage,
+    _durationMs: number
+  ): Promise<string> {
+    // Pre-recorded audio blobs cannot be directly fed to browser SpeechRecognition (which requires live mic).
+    // Returns empty string to allow typing fallback.
+    return '';
   }
 }
