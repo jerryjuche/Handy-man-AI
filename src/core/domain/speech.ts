@@ -10,39 +10,45 @@ export const SPEECH_LANGUAGES = SpeechLanguageSchema.options;
 export const ELEVENLABS_TTS_MODEL = 'eleven_v3';
 export const ELEVENLABS_STT_MODEL = 'scribe_v2';
 
-// Eleven v3 lists 70+ languages. Igbo is not one of them, so Igbo text-to-speech
-// must not be offered or reported as working.
+// ElevenLabs TTS support:
+// - en, ha: eleven_v3 with native code
+// - yo: eleven_v4 with 'yo' code
+// - pcm: eleven_v3 with 'en' voice code
+// - ig: eleven_v4 without language_code (experimental multilingual phonetics)
 export const TTS_LANGUAGE_SUPPORT: Record<SpeechLanguage, boolean> = {
   en: true,
   pcm: true,
   ha: true,
   yo: true,
-  ig: false,
+  ig: true, // Experimental without language code
 };
 
-// Scribe v2 lists 90+ languages including Yoruba, Igbo and Hausa. Nigerian Pidgin
-// is not a listed language, so Pidgin audio is transcribed by the browser instead.
+// Scribe v2 STT support:
+// - en, ha, yo, ig: native Scribe v2 ISO-639-3 codes
+// - pcm: scribe_v2 with 'eng' code (experimental fallback for Nigerian Pidgin)
 export const STT_LANGUAGE_SUPPORT: Record<SpeechLanguage, boolean> = {
   en: true,
-  pcm: false,
+  pcm: true, // Experimental using 'eng' code
   ha: true,
   yo: true,
   ig: true,
 };
 
-// Pidgin text is spoken with an English voice, as agreed for this integration.
+// Language code sent to ElevenLabs TTS endpoint.
+// null means omit the language_code parameter (needed for Igbo).
 export const TTS_LANGUAGE_CODE: Record<SpeechLanguage, 'en' | 'ha' | 'yo' | null> = {
   en: 'en',
   pcm: 'en',
   ha: 'ha',
   yo: 'yo',
-  ig: null,
+  ig: null, // Omit language_code to allow experimental synthesis
 };
 
-// Scribe accepts ISO 639-3 codes.
-export const STT_LANGUAGE_CODE: Record<SpeechLanguage, 'eng' | 'hau' | 'yor' | 'ibo' | null> = {
+// Language code sent to Scribe v2 STT endpoint.
+// Nigerian Pidgin sends 'eng' as experimental adapter code.
+export const STT_LANGUAGE_CODE: Record<SpeechLanguage, 'eng' | 'hau' | 'yor' | 'ibo'> = {
   en: 'eng',
-  pcm: null,
+  pcm: 'eng', // Experimental mapping
   ha: 'hau',
   yo: 'yor',
   ig: 'ibo',
@@ -57,21 +63,28 @@ export function isSttSupported(language: SpeechLanguage): boolean {
 }
 
 /**
- * Plain-language reason a pair is unavailable. Used in the voice lab and in error
- * responses so the UI never silently pretends an unsupported pair works.
+ * Checks whether an operation for a language is experimental.
+ * - Igbo TTS is experimental (synthesizes without language code).
+ * - Pidgin STT is experimental (transcribes with English language code).
  */
+export function isExperimental(operation: 'tts' | 'stt', language: SpeechLanguage): boolean {
+  if (operation === 'tts' && language === 'ig') return true;
+  if (operation === 'stt' && language === 'pcm') return true;
+  return false;
+}
+
 export function speechSupportReason(
   operation: 'tts' | 'stt',
   language: SpeechLanguage
 ): string | null {
   if (operation === 'tts') {
     if (language === 'ig') {
-      return 'Eleven v3 does not list Igbo for text-to-speech.';
+      return '[Experimental] Igbo is synthesized with Eleven v4 without language code.';
     }
     return null;
   }
-  if (language === 'pcm') {
-    return 'Scribe v2 does not list Nigerian Pidgin. Use the browser transcriber for Pidgin.';
+  if (operation === 'stt' && language === 'pcm') {
+    return '[Experimental] Nigerian Pidgin is transcribed with Scribe v2 using English hint.';
   }
   return null;
 }

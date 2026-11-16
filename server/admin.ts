@@ -18,6 +18,14 @@ export class AdminCheckError extends Error {
   }
 }
 
+export interface RequestContext {
+  ip?: string;
+  headers?: Record<string, string | string[] | undefined>;
+}
+
+// User schema from Supabase Auth:
+// Note: user_metadata is intentionally NOT checked because it is client-editable in Supabase!
+// app_metadata is secure and can only be set via the service role / SQL.
 const SupabaseUserSchema = z.object({
   id: z.string().min(1),
   email: z.string().optional(),
@@ -27,15 +35,8 @@ const SupabaseUserSchema = z.object({
       is_admin: z.boolean().optional(),
     })
     .optional(),
-  user_metadata: z
-    .object({
-      role: z.string().optional(),
-      is_admin: z.boolean().optional(),
-    })
-    .optional(),
 });
 
-const ProfileRowSchema = z.object({ is_admin: z.boolean().nullable() });
 const UserRoleRowSchema = z.object({ role: z.string() });
 
 function bearerToken(authorization: string | undefined): string | null {
@@ -58,13 +59,49 @@ export function supabaseConfig(): { url: string; anonKey: string } {
 }
 
 /**
- * Validates the caller's JWT against Supabase Auth.
- * Used to lock down voice endpoints to signed-in users.
+ * Checks whether a request qualifies for the dev-only local bypass.
+ * STRICT: Only when NODE_ENV === 'development' AND request is originating from localhost.
+ * Fails closed in production or across networks.
  */
-export async function verifyUser(authorization: string | undefined): Promise<{ id: string; email?: string }> {
+export function isLocalhostDevRequest(context?: RequestContext): boolean {
+  if (process.env.NODE_ENV !== 'development') {
+    return false;
+  }
+  if (!context) {
+    return false;
+  }
+
+  const ip = context.ip || '';
+  const isLocalIp =
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === '::ffff:127.0.0.1' ||
+    ip === 'localhost';
+
+  const hostHeader = context.headers?.host;
+  const hostStr = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader || '';
+  const isLocalHost = hostStr.startsWith('localhost:') || hostStr.startsWith('127.0.0.1:') || hostStr === 'localhost';
+
+  return isLocalIp || isLocalHost;
+}
+
+/**
+ * Validates caller identity:
+ * - In local development: accepts dev-admin-token if requested from localhost.
+ * - Otherwise: validates JWT with Supabase Auth (/auth/v1/user).
+ */
+export async function verifyUser(
+  authorization: string | undefined,
+  context?: RequestContext
+): Promise<{ id: string; email?: string }> {
   const token = bearerToken(authorization);
   if (!token) {
     throw new AdminCheckError('missing_token', 401, 'Sign-in is required to use voice services.');
+  }
+
+  // Dev-only bypass for localhost during development
+  if (token === 'dev-admin-token' && isLocalhostDevRequest(context)) {
+    return { id: 'dev-admin-id', email: 'dev-admin@localhost' };
   }
 
   const { url, anonKey } = supabaseConfig();
@@ -90,16 +127,26 @@ export async function verifyUser(authorization: string | undefined): Promise<{ i
 }
 
 /**
- * Verifies admin privileges using:
- * 1. public.has_role(role) security definer RPC function (preferred)
- * 2. public.user_roles table
- * 3. public.profiles.is_admin column (legacy migration v2 fallback)
- * 4. user auth metadata role ('admin')
+ * Enforces admin authorization.
+ * Strict rules:
+ * 1. Dev-only localhost bypass ('dev-admin-token') when in development.
+ * 2. Supabase Auth app_metadata (set only by server/service role, NOT client user_metadata).
+ * 3. Security definer public.has_role(role) RPC.
+ * 4. public.user_roles table.
+ * NO client-editable user_metadata or profiles.is_admin fallback.
  */
-export async function requireAdmin(authorization: string | undefined): Promise<void> {
+export async function requireAdmin(
+  authorization: string | undefined,
+  context?: RequestContext
+): Promise<void> {
   const token = bearerToken(authorization);
   if (!token) {
     throw new AdminCheckError('missing_token', 401, 'Admin sign-in is required.');
+  }
+
+  // Check 1: Dev-only localhost bypass
+  if (token === 'dev-admin-token' && isLocalhostDevRequest(context)) {
+    return;
   }
 
   const { url, anonKey } = supabaseConfig();
@@ -121,17 +168,12 @@ export async function requireAdmin(authorization: string | undefined): Promise<v
     throw new AdminCheckError('upstream_error', 502, 'The admin check returned an unexpected response.');
   }
 
-  // Check 1: User auth metadata role
-  if (
-    user.data.app_metadata?.role === 'admin' ||
-    user.data.app_metadata?.is_admin === true ||
-    user.data.user_metadata?.role === 'admin' ||
-    user.data.user_metadata?.is_admin === true
-  ) {
+  // Check 2: Secure app_metadata (managed strictly server-side / service_role)
+  if (user.data.app_metadata?.role === 'admin' || user.data.app_metadata?.is_admin === true) {
     return;
   }
 
-  // Check 2: has_role security definer RPC
+  // Check 3: Security-definer has_role function
   try {
     const rpcResponse = await fetch(`${url}/rest/v1/rpc/has_role`, {
       method: 'POST',
@@ -143,11 +185,10 @@ export async function requireAdmin(authorization: string | undefined): Promise<v
       if (isRoleAdmin === true) return;
     }
   } catch {
-    // Continue to next check if RPC fails
+    // Continue to user_roles check
   }
 
-  // Check 3: user_roles table
-  let userRolesMissing = false;
+  // Check 4: user_roles table
   try {
     const rolesResponse = await fetch(
       `${url}/rest/v1/user_roles?select=role&user_id=eq.${encodeURIComponent(user.data.id)}&role=eq.admin`,
@@ -159,38 +200,14 @@ export async function requireAdmin(authorization: string | undefined): Promise<v
         return;
       }
     } else if (rolesResponse.status === 404) {
-      userRolesMissing = true;
-    }
-  } catch {
-    // Continue to profiles check
-  }
-
-  // Check 4: profiles table is_admin
-  let profilesMissing = false;
-  try {
-    const profileResponse = await fetch(
-      `${url}/rest/v1/profiles?select=is_admin&id=eq.${encodeURIComponent(user.data.id)}`,
-      { headers }
-    );
-    if (profileResponse.ok) {
-      const rows = z.array(ProfileRowSchema).safeParse(await profileResponse.json().catch(() => null));
-      if (rows.success && rows.data.some((row) => row.is_admin === true)) {
-        return;
-      }
-      throw new AdminCheckError('not_admin', 403, 'This page is for administrators only.');
-    } else if (profileResponse.status === 404) {
-      profilesMissing = true;
+      throw new AdminCheckError(
+        'schema_missing',
+        503,
+        'Database table user_roles does not exist yet in Supabase. Please apply the migration.'
+      );
     }
   } catch (err) {
     if (err instanceof AdminCheckError) throw err;
-  }
-
-  if (userRolesMissing && profilesMissing) {
-    throw new AdminCheckError(
-      'schema_missing',
-      503,
-      'Database tables (user_roles / profiles) do not exist yet in Supabase. Please apply the migration.'
-    );
   }
 
   throw new AdminCheckError('not_admin', 403, 'This page is for administrators only.');

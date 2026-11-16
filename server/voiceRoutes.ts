@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { AdminCheckError, requireAdmin, verifyUser } from './admin';
+import { AdminCheckError, requireAdmin, verifyUser, supabaseConfig } from './admin';
 import { checkUserRateLimit } from './rateLimiter';
 import { getCreditGuardStatus } from './creditGuard';
 import {
@@ -36,6 +36,48 @@ function sendError(res: Response, error: unknown): void {
   });
 }
 
+// Minimal Supabase email sign-in endpoint for Voice Lab (dev/admin use only)
+voiceRouter.post('/login', async (req: Request, res: Response) => {
+  try {
+    const { email, password } = req.body || {};
+    if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+      res.status(400).json({ error: { code: 'invalid_input', message: 'Email and password are required.' } });
+      return;
+    }
+
+    const { url, anonKey } = supabaseConfig();
+    const tokenResponse = await fetch(`${url}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers: {
+        apikey: anonKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email, password }),
+    });
+
+    const data = await tokenResponse.json();
+    if (!tokenResponse.ok) {
+      res.status(tokenResponse.status).json({
+        error: {
+          code: 'auth_failed',
+          message: data?.error_description || data?.msg || 'Authentication failed with Supabase.',
+        },
+      });
+      return;
+    }
+
+    res.json({
+      access_token: data.access_token,
+      user: {
+        id: data.user?.id,
+        email: data.user?.email,
+      },
+    });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 // Which pairs the configured models can actually handle + credit guard status
 voiceRouter.get('/capabilities', (_req: Request, res: Response) => {
   const creditStatus = getCreditGuardStatus();
@@ -49,7 +91,7 @@ voiceRouter.get('/capabilities', (_req: Request, res: Response) => {
 
 voiceRouter.get('/admin-check', async (req: Request, res: Response) => {
   try {
-    await requireAdmin(req.headers.authorization);
+    await requireAdmin(req.headers.authorization, { ip: req.ip, headers: req.headers });
     res.json({ admin: true });
   } catch (error) {
     sendError(res, error);
@@ -62,7 +104,7 @@ async function authenticateAndRateLimit(req: Request, res: Response): Promise<st
   let userId: string;
 
   try {
-    const user = await verifyUser(authHeader);
+    const user = await verifyUser(authHeader, { ip: req.ip, headers: req.headers });
     userId = user.id;
   } catch (err) {
     sendError(res, err);

@@ -1,6 +1,6 @@
 /**
  * Per-user rate limiting for voice endpoints.
- * Limits requests in a sliding window to protect against abuse and runaway usage.
+ * Tightened to protect against abuse and respect the 400 daily character cap.
  */
 
 interface RateLimitBucket {
@@ -9,9 +9,9 @@ interface RateLimitBucket {
 
 const userBuckets = new Map<string, RateLimitBucket>();
 
-// 30 requests per 10 minutes per user
+// 10 requests per 10 minutes per user
 const WINDOW_MS = 10 * 60 * 1000;
-const MAX_REQUESTS_PER_WINDOW = 30;
+const MAX_REQUESTS_PER_WINDOW = 10;
 
 export function checkUserRateLimit(userId: string): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
   const now = Date.now();
@@ -40,4 +40,8 @@ export function checkUserRateLimit(userId: string): { allowed: boolean; remainin
     remaining: MAX_REQUESTS_PER_WINDOW - bucket.timestamps.length,
     retryAfterSeconds: 0,
   };
+}
+
+export function resetRateLimitsForTests(): void {
+  userBuckets.clear();
 }

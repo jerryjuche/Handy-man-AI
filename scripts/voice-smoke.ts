@@ -4,6 +4,7 @@ import { config } from 'dotenv';
 import {
   SPEECH_LANGUAGES,
   SpeechLanguage,
+  isExperimental,
   isSttSupported,
   isTtsSupported,
 } from '../src/core/domain/speech';
@@ -100,7 +101,7 @@ async function main(): Promise<number> {
     }
 
     if (!isTtsSupported(language)) {
-      report(`tts [${language}] skipped: not listed by Eleven v3`);
+      report(`tts [${language}] skipped: not supported`);
       continue;
     }
 
@@ -111,7 +112,8 @@ async function main(): Promise<number> {
       const file = path.join(OUTPUT_DIR, `${language}.mp3`);
       fs.writeFileSync(file, result.audio);
       saved[language] = file;
-      report(`tts [${language}] ok (model=${result.model}, bytes=${result.audio.byteLength}, latency=${elapsed}ms)`);
+      const expTag = isExperimental('tts', language) ? ' [EXPERIMENTAL]' : '';
+      report(`tts [${language}] ok (model=${result.model}, bytes=${result.audio.byteLength}, latency=${elapsed}ms${expTag})`);
     } catch (error) {
       failures += 1;
       const code = error instanceof VoiceError ? error.code : 'unexpected_error';
@@ -125,7 +127,7 @@ async function main(): Promise<number> {
     const sample = SAMPLES[language];
 
     if (!isSttSupported(language)) {
-      report(`stt [${language}] skipped: not listed by Scribe v2`);
+      report(`stt [${language}] skipped: not supported`);
       continue;
     }
 
@@ -152,12 +154,13 @@ async function main(): Promise<number> {
       });
       const elapsed = Math.round(performance.now() - started);
       const sim = computeSimilarity(sample, result.text);
+      const expTag = isExperimental('stt', language) ? ' [EXPERIMENTAL]' : '';
 
-      report(`\nLanguage: [${language.toUpperCase()}]`);
-      report(`  Expected:    "${sample}"`);
-      report(`  Transcribed: "${result.text}"`);
-      report(`  Similarity:  ${(sim * 100).toFixed(1)}%`);
-      report(`  Timing:      ${elapsed}ms (model=${result.model})`);
+      report(`\nLanguage: [${language.toUpperCase()}]${expTag}`);
+      report(`  Expected:                         "${sample}"`);
+      report(`  Transcribed:                      "${result.text}"`);
+      report(`  Similarity (Synthetic round-trip): ${(sim * 100).toFixed(1)}%`);
+      report(`  Timing:                           ${elapsed}ms (model=${result.model})`);
     } catch (error) {
       failures += 1;
       const code = error instanceof VoiceError ? error.code : 'unexpected_error';

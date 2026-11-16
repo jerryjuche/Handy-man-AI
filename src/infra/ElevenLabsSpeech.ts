@@ -118,6 +118,19 @@ async function toVoiceApiError(response: Response): Promise<VoiceApiError> {
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
+  if (typeof FileReader === 'undefined') {
+    return blob.arrayBuffer().then((buf) => {
+      if (typeof Buffer !== 'undefined') {
+        return Buffer.from(buf).toString('base64');
+      }
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      for (let i = 0; i < bytes.byteLength; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary);
+    });
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {

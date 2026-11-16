@@ -181,21 +181,26 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
   }
 
   const languageCode = TTS_LANGUAGE_CODE[input.language];
-  if (!languageCode) {
-    throw new VoiceError(
-      'unsupported_language',
-      422,
-      speechSupportReason('tts', input.language) || 'This language is not supported.'
-    );
-  }
 
   const voiceId = (process.env.ELEVENLABS_VOICE_ID || DEFAULT_VOICE_ID).trim();
   const url = `${apiBase()}/v1/text-to-speech/${encodeURIComponent(
     voiceId
   )}?output_format=mp3_44100_128`;
 
-  // Eleven v3 does not list Yoruba (only 74 languages). Eleven v4 added Yoruba (94 languages).
-  const modelId = input.language === 'yo' ? 'eleven_v4' : ELEVENLABS_TTS_MODEL;
+  // Eleven v3 does not list Yoruba (only 74 languages). Eleven v4 added Yoruba.
+  // Igbo is synthesized using Eleven v4 without language_code (experimental).
+  const modelId =
+    input.language === 'yo' || input.language === 'ig'
+      ? 'eleven_v4'
+      : ELEVENLABS_TTS_MODEL;
+
+  const bodyPayload: Record<string, unknown> = {
+    text: input.text,
+    model_id: modelId,
+  };
+  if (languageCode) {
+    bodyPayload.language_code = languageCode;
+  }
 
   const response = await callElevenLabs(url, {
     method: 'POST',
@@ -204,11 +209,7 @@ export async function synthesizeSpeech(input: TtsRequest): Promise<SynthesizedSp
       'Content-Type': 'application/json',
       Accept: 'audio/mpeg',
     },
-    body: JSON.stringify({
-      text: input.text,
-      model_id: modelId,
-      language_code: languageCode,
-    }),
+    body: JSON.stringify(bodyPayload),
   });
 
   if (!response.ok) {
@@ -255,13 +256,6 @@ export async function transcribeAudio(input: SttRequest): Promise<TranscriptionR
   }
 
   const languageCode = STT_LANGUAGE_CODE[input.language];
-  if (!languageCode) {
-    throw new VoiceError(
-      'unsupported_language',
-      422,
-      speechSupportReason('stt', input.language) || 'This language is not supported.'
-    );
-  }
 
   const audio = Buffer.from(input.audioBase64, 'base64');
   if (audio.byteLength === 0) {

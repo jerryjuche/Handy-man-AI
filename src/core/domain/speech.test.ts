@@ -4,23 +4,28 @@ import {
   SPEECH_LANGUAGES,
   STT_LANGUAGE_CODE,
   TTS_LANGUAGE_CODE,
+  isExperimental,
   isSttSupported,
   isTtsSupported,
   speechSupportReason,
 } from './speech.ts';
 
-test('Pidgin is supported for speech but not for transcription', () => {
+test('Pidgin is supported for speech and experimental transcription with eng code', () => {
   assert.equal(isTtsSupported('pcm'), true);
-  assert.equal(isSttSupported('pcm'), false);
+  assert.equal(isSttSupported('pcm'), true);
   assert.equal(TTS_LANGUAGE_CODE.pcm, 'en');
-  assert.equal(STT_LANGUAGE_CODE.pcm, null);
+  assert.equal(STT_LANGUAGE_CODE.pcm, 'eng');
+  assert.equal(isExperimental('stt', 'pcm'), true);
+  assert.equal(isExperimental('tts', 'pcm'), false);
 });
 
-test('Igbo is supported for transcription but not for Eleven v3 speech', () => {
-  assert.equal(isTtsSupported('ig'), false);
+test('Igbo is supported for transcription and experimental eleven_v4 speech', () => {
+  assert.equal(isTtsSupported('ig'), true);
   assert.equal(isSttSupported('ig'), true);
   assert.equal(TTS_LANGUAGE_CODE.ig, null);
   assert.equal(STT_LANGUAGE_CODE.ig, 'ibo');
+  assert.equal(isExperimental('tts', 'ig'), true);
+  assert.equal(isExperimental('stt', 'ig'), false);
 });
 
 test('Hausa and Yoruba are mapped for both operations', () => {
@@ -42,7 +47,7 @@ test('English is mapped for both operations', () => {
   assert.equal(STT_LANGUAGE_CODE.en, 'eng');
 });
 
-test('unsupported pairs explain themselves instead of failing silently', () => {
+test('experimental pairs explain their configuration details', () => {
   assert.match(speechSupportReason('tts', 'ig') || '', /Igbo/);
   assert.match(speechSupportReason('stt', 'pcm') || '', /Pidgin/);
   assert.equal(speechSupportReason('tts', 'yo'), null);

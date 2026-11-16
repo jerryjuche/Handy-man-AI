@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Mic, Play, ShieldCheck, Square, Timer } from 'lucide-react';
+import { ArrowLeft, KeyRound, Lock, LogIn, Mic, Play, ShieldAlert, ShieldCheck, Square, Timer } from 'lucide-react';
 import { Button } from '../../../shared/ui/Button';
 import { Card } from '../../../shared/ui/Card';
 import { EmptyState } from '../../../shared/ui/EmptyState';
@@ -7,6 +7,7 @@ import { getTranslation } from '../../../i18n/strings';
 import {
   SPEECH_LANGUAGES,
   SpeechLanguage,
+  isExperimental,
   isSttSupported,
   isTtsSupported,
   speechSupportReason,
@@ -50,7 +51,13 @@ function readErrorCode(body: unknown): string | null {
 
 export const VoiceLabPage: React.FC = () => {
   const [access, setAccess] = useState<AccessState>('checking');
-  const [token, setToken] = useState('');
+  const [token, setToken] = useState(() => sessionStorage.getItem('voice_lab_token') || '');
+  const [authMode, setAuthMode] = useState<'bypass' | 'login' | 'token'>('bypass');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [language, setLanguage] = useState<SpeechLanguage>('en');
   const [text, setText] = useState(SAMPLE_PHRASES.en);
   const [ttsMs, setTtsMs] = useState<number | null>(null);
@@ -68,12 +75,16 @@ export const VoiceLabPage: React.FC = () => {
 
   const checkAccess = async (candidateToken: string) => {
     setAccess('checking');
+    setAuthError(null);
     try {
       const response = await fetch('/api/voice/admin-check', {
         headers: candidateToken ? { Authorization: `Bearer ${candidateToken}` } : {},
       });
       const body = await response.json().catch(() => null);
       if (response.ok) {
+        if (candidateToken) {
+          sessionStorage.setItem('voice_lab_token', candidateToken);
+        }
         const capabilities = await loadSpeechCapabilities();
         setAccess(capabilities.configured ? 'ready' : 'unconfigured');
         return;
@@ -89,7 +100,8 @@ export const VoiceLabPage: React.FC = () => {
   };
 
   useEffect(() => {
-    void checkAccess('');
+    const savedToken = sessionStorage.getItem('voice_lab_token') || '';
+    void checkAccess(savedToken);
     return () => {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       const recorder = recorderRef.current;
@@ -100,6 +112,42 @@ export const VoiceLabPage: React.FC = () => {
       }
     };
   }, []);
+
+  const handleDevBypass = () => {
+    const devToken = 'dev-admin-token';
+    setToken(devToken);
+    void checkAccess(devToken);
+  };
+
+  const handleEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email || !password) {
+      setAuthError('Please enter both email and password.');
+      return;
+    }
+    setLoginLoading(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/voice/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setAuthError(data?.error?.message || 'Login failed.');
+        return;
+      }
+      if (data?.access_token) {
+        setToken(data.access_token);
+        void checkAccess(data.access_token);
+      }
+    } catch {
+      setAuthError('Could not reach voice login service.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
 
   const selectLanguage = (next: SpeechLanguage) => {
     setLanguage(next);
@@ -221,12 +269,17 @@ export const VoiceLabPage: React.FC = () => {
     return (
       <LabShell>
         <EmptyState
-          icon={<ShieldCheck className="w-6 h-6" />}
+          icon={<ShieldAlert className="w-6 h-6" />}
           title="Database migration required"
-          description="The user_roles and profiles tables do not exist in your Supabase project yet. Please run supabase_migration_v3_user_roles.sql in your Supabase SQL Editor, then try again."
+          description="The user_roles and profiles tables do not exist in your Supabase project yet. Please run supabase_migration_v3_user_roles.sql in your Supabase SQL Editor, or use the dev bypass on localhost."
           actionLabel="Check again"
           onAction={() => void checkAccess(token)}
         />
+        <div className="mt-4 text-center">
+          <Button variant="secondary" onClick={handleDevBypass}>
+            Use Localhost Dev Bypass
+          </Button>
+        </div>
       </LabShell>
     );
   }
@@ -235,7 +288,7 @@ export const VoiceLabPage: React.FC = () => {
     return (
       <LabShell>
         <EmptyState
-          icon={<ShieldCheck className="w-6 h-6" />}
+          icon={<ShieldAlert className="w-6 h-6" />}
           title={t.errorTitle}
           description={t.errorBody}
           actionLabel={t.retry}
@@ -248,24 +301,109 @@ export const VoiceLabPage: React.FC = () => {
   if (access === 'denied') {
     return (
       <LabShell>
-        <Card className="space-y-3">
-          <h1 className="text-base font-extrabold text-[#14231C]">{t.deniedTitle}</h1>
-          <p className="text-xs text-[#4A5A52] leading-relaxed">{t.deniedBody}</p>
-          <label className="flex flex-col gap-1.5" htmlFor="voice-lab-token">
-            <span className="text-xs font-bold text-[#14231C]">{t.tokenLabel}</span>
-            <input
-              id="voice-lab-token"
-              type="password"
-              autoComplete="off"
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#E5DED0] rounded-xl text-sm font-semibold focus:outline-none focus:border-[#0E7A4F]"
-            />
-            <span className="text-[11px] text-[#4A5A52]">{t.tokenHelper}</span>
-          </label>
-          <Button onClick={() => void checkAccess(token)} disabled={token.trim().length === 0}>
-            {t.tokenSubmit}
-          </Button>
+        <Card className="space-y-4">
+          <div>
+            <h1 className="text-base font-extrabold text-[#14231C]">{t.deniedTitle}</h1>
+            <p className="text-xs text-[#4A5A52] leading-relaxed mt-1">{t.deniedBody}</p>
+          </div>
+
+          <div className="flex border-b border-[#E5DED0] gap-2 pb-2 text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => setAuthMode('bypass')}
+              className={`px-3 py-1.5 rounded-lg ${
+                authMode === 'bypass' ? 'bg-[#0E7A4F] text-white' : 'text-[#4A5A52] hover:bg-[#FAF8F5]'
+              }`}
+            >
+              Dev Bypass (Localhost)
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthMode('login')}
+              className={`px-3 py-1.5 rounded-lg ${
+                authMode === 'login' ? 'bg-[#0E7A4F] text-white' : 'text-[#4A5A52] hover:bg-[#FAF8F5]'
+              }`}
+            >
+              Supabase Email Sign-in
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthMode('token')}
+              className={`px-3 py-1.5 rounded-lg ${
+                authMode === 'token' ? 'bg-[#0E7A4F] text-white' : 'text-[#4A5A52] hover:bg-[#FAF8F5]'
+              }`}
+            >
+              Manual Token
+            </button>
+          </div>
+
+          {authError && (
+            <div className="p-2.5 rounded-lg bg-[#FDF2F0] border border-[#D9381E]/30 text-xs text-[#D9381E] font-medium">
+              {authError}
+            </div>
+          )}
+
+          {authMode === 'bypass' && (
+            <div className="space-y-3">
+              <p className="text-xs text-[#4A5A52]">
+                In development on localhost, you can bypass the database role check with a single click. This works only when <code className="bg-[#FAF8F5] px-1 py-0.5 rounded font-mono text-[11px]">NODE_ENV=development</code> and fails closed elsewhere.
+              </p>
+              <Button onClick={handleDevBypass} icon={<KeyRound className="w-4 h-4" />}>
+                Authenticate via Dev Bypass
+              </Button>
+            </div>
+          )}
+
+          {authMode === 'login' && (
+            <form onSubmit={handleEmailLogin} className="space-y-3">
+              <label className="flex flex-col gap-1 text-xs font-bold text-[#14231C]">
+                Email
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="admin@example.com"
+                  required
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5DED0] rounded-xl text-xs font-semibold focus:outline-none focus:border-[#0E7A4F]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-bold text-[#14231C]">
+                Password
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  required
+                  className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5DED0] rounded-xl text-xs font-semibold focus:outline-none focus:border-[#0E7A4F]"
+                />
+              </label>
+              <Button type="submit" loading={loginLoading} icon={<LogIn className="w-4 h-4" />}>
+                Sign In to Voice Lab
+              </Button>
+            </form>
+          )}
+
+          {authMode === 'token' && (
+            <div className="space-y-3">
+              <label className="flex flex-col gap-1.5" htmlFor="voice-lab-token">
+                <span className="text-xs font-bold text-[#14231C]">{t.tokenLabel}</span>
+                <input
+                  id="voice-lab-token"
+                  type="password"
+                  autoComplete="off"
+                  value={token}
+                  onChange={(event) => setToken(event.target.value)}
+                  placeholder="eyJhbGciOi..."
+                  className="w-full px-3.5 py-2 bg-[#FAF8F5] border border-[#E5DED0] rounded-xl text-xs font-mono focus:outline-none focus:border-[#0E7A4F]"
+                />
+                <span className="text-[11px] text-[#4A5A52]">{t.tokenHelper}</span>
+              </label>
+              <Button onClick={() => void checkAccess(token)} disabled={token.trim().length === 0} icon={<Lock className="w-4 h-4" />}>
+                {t.tokenSubmit}
+              </Button>
+            </div>
+          )}
         </Card>
       </LabShell>
     );
@@ -273,6 +411,8 @@ export const VoiceLabPage: React.FC = () => {
 
   const ttsSupported = isTtsSupported(language);
   const sttSupported = isSttSupported(language);
+  const isTtsExp = isExperimental('tts', language);
+  const isSttExp = isExperimental('stt', language);
 
   return (
     <LabShell>
@@ -286,36 +426,51 @@ export const VoiceLabPage: React.FC = () => {
         <Card className="space-y-2">
           <p className="text-xs font-bold text-[#14231C]">{t.language}</p>
           <div className="flex flex-wrap gap-1.5">
-            {SPEECH_LANGUAGES.map((code) => (
-              <button
-                key={code}
-                type="button"
-                onClick={() => selectLanguage(code)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border ${
-                  language === code
-                    ? 'bg-[#0E7A4F] text-white border-[#0E7A4F]'
-                    : 'bg-[#F6F1E7] text-[#14231C] border-[#E5DED0]'
-                }`}
-              >
-                {LANGUAGE_LABELS[code]}
-              </button>
-            ))}
+            {SPEECH_LANGUAGES.map((code) => {
+              const hasExp = isExperimental('tts', code) || isExperimental('stt', code);
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => selectLanguage(code)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border flex items-center gap-1 ${
+                    language === code
+                      ? 'bg-[#0E7A4F] text-white border-[#0E7A4F]'
+                      : 'bg-[#F6F1E7] text-[#14231C] border-[#E5DED0]'
+                  }`}
+                >
+                  {LANGUAGE_LABELS[code]}
+                  {hasExp && (
+                    <span className="text-[9px] uppercase px-1 py-0.2 rounded bg-amber-200 text-amber-900 font-bold ml-1">
+                      exp
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
           <p className="text-[11px] text-[#4A5A52]">{t.sampleNotice}</p>
         </Card>
 
         <Card className="space-y-2">
-          <label className="flex flex-col gap-1.5" htmlFor="voice-lab-text">
-            <span className="text-xs font-bold text-[#14231C]">{t.phraseLabel}</span>
-            <textarea
-              id="voice-lab-text"
-              value={text}
-              onChange={(event) => setText(event.target.value)}
-              maxLength={3000}
-              rows={3}
-              className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#E5DED0] rounded-xl text-sm font-semibold focus:outline-none focus:border-[#0E7A4F]"
-            />
-          </label>
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-bold text-[#14231C]" htmlFor="voice-lab-text">
+              {t.phraseLabel}
+            </label>
+            {isTtsExp && (
+              <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded-full">
+                [Experimental: Igbo TTS]
+              </span>
+            )}
+          </div>
+          <textarea
+            id="voice-lab-text"
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            maxLength={3000}
+            rows={3}
+            className="w-full px-3.5 py-2.5 bg-[#FAF8F5] border border-[#E5DED0] rounded-xl text-sm font-semibold focus:outline-none focus:border-[#0E7A4F]"
+          />
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-[#4A5A52]">{text.length} / 3000</span>
             <Button
@@ -337,7 +492,14 @@ export const VoiceLabPage: React.FC = () => {
 
         <Card className="space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-[#14231C]">{t.transcribe}</span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold text-[#14231C]">{t.transcribe}</span>
+              {isSttExp && (
+                <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded-full">
+                  [Experimental: Pidgin STT]
+                </span>
+              )}
+            </div>
             <Button
               size="sm"
               variant={isRecording ? 'danger' : 'secondary'}

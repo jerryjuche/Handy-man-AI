@@ -28,8 +28,12 @@ import {
   SEEDED_NOTIFICATIONS 
 } from './data/seedData';
 import { getTranslation } from './i18n/strings';
-import { CartoonMap } from './components/CartoonMap';
-import { LiveConversationModal } from './features/voice/LiveConversationModal';
+const CartoonMap = React.lazy(() =>
+  import('./components/CartoonMap').then((m) => ({ default: m.CartoonMap }))
+);
+const LiveConversationModal = React.lazy(() =>
+  import('./features/voice/LiveConversationModal').then((m) => ({ default: m.LiveConversationModal }))
+);
 import { LandingPage } from './features/landing/LandingPage';
 import { AuthModal } from './features/auth/AuthModal';
 import { OnboardingModal } from './features/onboarding/OnboardingModal';
@@ -476,16 +480,18 @@ export default function App() {
       {/* 3. MAIN VIEW (Map, Bookings, Chats, Profile) */}
       <main className="flex-1 w-full flex flex-col relative">
         {activeTab === 'map' && (
-          <CartoonMap
-            businesses={businesses}
-            selectedBusiness={selectedBusiness}
-            onSelectBusiness={(b) => setSelectedBusiness(b)}
-            activeCategory={activeCategory}
-            onSelectCategory={(c) => setActiveCategory(c)}
-            onOpenCoverageCheck={() => setIsCoverageOpen(true)}
-            onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
-            voiceTapsRemaining={2}
-          />
+          <React.Suspense fallback={<div className="flex-1 w-full bg-[#E5DED0] animate-pulse" />}>
+            <CartoonMap
+              businesses={businesses}
+              selectedBusiness={selectedBusiness}
+              onSelectBusiness={(b) => setSelectedBusiness(b)}
+              activeCategory={activeCategory}
+              onSelectCategory={(c) => setActiveCategory(c)}
+              onOpenCoverageCheck={() => setIsCoverageOpen(true)}
+              onOpenVoiceModal={() => setIsVoiceModalOpen(true)}
+              voiceTapsRemaining={2}
+            />
+          </React.Suspense>
         )}
 
         {activeTab === 'bookings' && (
@@ -593,18 +599,22 @@ export default function App() {
       {/* 4. MODALS & OVERLAYS */}
 
       {/* Live Voice Conversation Modal (Full-Screen Turn-Taking with Animated Orb) */}
-      <LiveConversationModal
-        isOpen={isVoiceModalOpen}
-        onClose={() => setIsVoiceModalOpen(false)}
-        language={language}
-        onSelectLanguage={setLanguage}
-        businesses={businesses}
-        onSelectBusiness={(b) => setSelectedBusiness(b)}
-        onFilterCategory={(c) => {
-          setActiveCategory(c);
-          setActiveTab('map');
-        }}
-      />
+      <React.Suspense fallback={null}>
+        {isVoiceModalOpen && (
+          <LiveConversationModal
+            isOpen={isVoiceModalOpen}
+            onClose={() => setIsVoiceModalOpen(false)}
+            language={language}
+            onSelectLanguage={setLanguage}
+            businesses={businesses}
+            onSelectBusiness={(b) => setSelectedBusiness(b)}
+            onFilterCategory={(c) => {
+              setActiveCategory(c);
+              setActiveTab('map');
+            }}
+          />
+        )}
+      </React.Suspense>
 
       {/* Auth Modal (Login & 4-Step Sign Up Wizard) */}
       <AuthModal

@@ -40,22 +40,18 @@ test('text of exactly 3000 characters is accepted', () => {
   assert.equal(parsed.success, true);
 });
 
-test('Igbo text-to-speech is refused without calling ElevenLabs', async () => {
+test('Igbo text-to-speech is accepted on eleven_v4 without a language_code', async () => {
   useKey('test-key');
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
+  let requestedBody: any = null;
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    requestedBody = JSON.parse(init?.body as string);
     return audioResponse();
   }) as typeof fetch;
 
-  await assert.rejects(
-    () => synthesizeSpeech({ text: 'Ndewo', language: 'ig' }),
-    (error: unknown) =>
-      error instanceof VoiceError &&
-      error.code === 'unsupported_language' &&
-      error.status === 422
-  );
-  assert.equal(calls, 0);
+  const result = await synthesizeSpeech({ text: 'Ndewo', language: 'ig' });
+  assert.equal(result.model, 'eleven_v4');
+  assert.equal(requestedBody?.model_id, 'eleven_v4');
+  assert.equal(requestedBody?.language_code, undefined);
 });
 
 test('Pidgin text is spoken with the English voice and eleven_v3', async () => {
@@ -126,25 +122,24 @@ test('a missing key is a typed configuration error', async () => {
   );
 });
 
-test('Pidgin transcription is refused without calling ElevenLabs', async () => {
+test('Pidgin transcription is sent to scribe_v2 with the eng language code', async () => {
   useKey('test-key');
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
-    return new Response(JSON.stringify({ text: 'x' }), { status: 200 });
+  let requestedLang: string | null = null;
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    const formData = init?.body as FormData;
+    requestedLang = formData.get('language_code') as string;
+    return new Response(JSON.stringify({ text: 'pipe dey leak' }), { status: 200 });
   }) as typeof fetch;
 
-  await assert.rejects(
-    () =>
-      transcribeAudio({
-        audioBase64: Buffer.from('audio').toString('base64'),
-        mimeType: 'audio/webm',
-        language: 'pcm',
-        durationMs: 1000,
-      }),
-    (error: unknown) => error instanceof VoiceError && error.code === 'unsupported_language'
-  );
-  assert.equal(calls, 0);
+  const result = await transcribeAudio({
+    audioBase64: Buffer.from('audio').toString('base64'),
+    mimeType: 'audio/webm',
+    language: 'pcm',
+    durationMs: 1000,
+  });
+  assert.equal(result.language, 'pcm');
+  assert.equal(requestedLang, 'eng');
+  assert.equal(result.text, 'pipe dey leak');
 });
 
 test('audio over 5 MB is refused before any request', async () => {
