@@ -26,8 +26,12 @@ jobs:
           node-version: '22'
           cache: npm
 
+      # --legacy-peer-deps: package.json pins esbuild ^0.25.0 while vite 8
+      # declares peerOptional esbuild ^0.27 || ^0.28. The committed lockfile
+      # already resolved this graph, so install it as-is instead of letting
+      # npm re-resolve and abort.
       - name: Install dependencies (npm ci, from package-lock.json)
-        run: npm ci --no-audit --no-fund
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
 
       - name: Typecheck, unit tests and production build
         run: npm run verify
