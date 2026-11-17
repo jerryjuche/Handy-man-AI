@@ -261,6 +261,74 @@ test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects
   }
 });
 
+test('Endpoint /api/voice/dev-token: fails in production, non-local address, or unset bypass token, with matching success', () => {
+  const origEnv = { ...process.env };
+
+  try {
+    process.env.NODE_ENV = 'development';
+    process.env.ALLOW_DEV_BYPASS = '1';
+    process.env.DEV_BYPASS_TOKEN = 'mock-random-dev-token-9988';
+
+    // Helper simulating /api/voice/dev-token handler logic
+    function handleDevTokenRequest(remoteAddress?: string) {
+      const isDev = isLocalhostDevRequest({ remoteAddress });
+      if (!isDev) {
+        return { status: 403, error: 'forbidden' };
+      }
+      const token = getDevBypassToken();
+      if (!token) {
+        return { status: 503, error: 'not_configured' };
+      }
+      return { status: 200, token };
+    }
+
+    // 1. Success case: development + localhost + token set
+    const okRes = handleDevTokenRequest('127.0.0.1');
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.token, 'mock-random-dev-token-9988');
+
+    // IPv6 loopback also succeeds
+    assert.equal(handleDevTokenRequest('::1').status, 200);
+    assert.equal(handleDevTokenRequest('::ffff:127.0.0.1').status, 200);
+
+    // 2. Fails in production (403 forbidden)
+    process.env.NODE_ENV = 'production';
+    const prodRes = handleDevTokenRequest('127.0.0.1');
+    assert.equal(prodRes.status, 403);
+    assert.equal(prodRes.error, 'forbidden');
+    // Paired success: restore development
+    process.env.NODE_ENV = 'development';
+    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+
+    // 3. Fails from non-local address (403 forbidden)
+    const remoteRes = handleDevTokenRequest('198.51.100.44');
+    assert.equal(remoteRes.status, 403);
+    assert.equal(remoteRes.error, 'forbidden');
+    // Paired success: local address
+    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+
+    // 4. Fails when ALLOW_DEV_BYPASS is unset or not '1'
+    delete process.env.ALLOW_DEV_BYPASS;
+    assert.equal(handleDevTokenRequest('127.0.0.1').status, 403);
+    process.env.ALLOW_DEV_BYPASS = '0';
+    assert.equal(handleDevTokenRequest('127.0.0.1').status, 403);
+    // Paired success: restore ALLOW_DEV_BYPASS = '1'
+    process.env.ALLOW_DEV_BYPASS = '1';
+    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+
+    // 5. Fails when DEV_BYPASS_TOKEN is unset or empty (503 not_configured)
+    delete process.env.DEV_BYPASS_TOKEN;
+    const noTokenRes = handleDevTokenRequest('127.0.0.1');
+    assert.equal(noTokenRes.status, 503);
+    assert.equal(noTokenRes.error, 'not_configured');
+    // Paired success: restore token
+    process.env.DEV_BYPASS_TOKEN = 'restored-token';
+    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+  } finally {
+    process.env = origEnv;
+  }
+});
+
 test('Admin Auth: rejects client user_metadata and requires app_metadata or DB role', async () => {
   const origEnv = { ...process.env };
   process.env.NODE_ENV = 'production';
