@@ -15,7 +15,7 @@
     "verify": "npm run lint && npm run test && npm run build"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24"
   },
   "dependencies": {
     "@elevenlabs/elevenlabs-js": "^2.78.0",
