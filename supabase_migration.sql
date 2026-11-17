@@ -704,8 +704,8 @@ BEGIN
   SET stage = 'completed' 
   WHERE id = p_booking_id AND customer_confirmed_completed = TRUE AND provider_confirmed_completed = TRUE;
 
-  -- Recompute verified for the business
-  PERFORM public.recompute_business_verified_status();
+  -- Recompute verified for the business after completion
+  PERFORM public.perform_business_recompute(v_b.business_id);
 
   RETURN jsonb_build_object('success', true);
 END;
