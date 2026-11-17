@@ -162,6 +162,7 @@ test('Phrase Cache: caches audio buffer for repeated requests', () => {
 // -------------------------------------------------------------
 test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects spoofed headers', async () => {
   const origEnv = { ...process.env };
+  const origFetch = globalThis.fetch;
   process.env.SUPABASE_URL = 'https://mock.supabase.co';
   process.env.SUPABASE_ANON_KEY = 'mock-anon-key';
   process.env.ALLOW_DEV_BYPASS = '1';
@@ -257,74 +258,87 @@ test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects
       requireAdmin(`Bearer ${validBypassToken}`, validCtx)
     );
   } finally {
+    globalThis.fetch = origFetch;
     process.env = origEnv;
   }
 });
 
-test('Endpoint /api/voice/dev-token: fails in production, non-local address, or unset bypass token, with matching success', () => {
+test('Endpoint /api/voice/dev-token: calls real route handler on real server and tests all rejection/success cases', async () => {
   const origEnv = { ...process.env };
+  const express = (await import('express')).default;
+  const { voiceRouter } = await import('./voiceRoutes.ts');
+
+  process.env.NODE_ENV = 'development';
+  process.env.ALLOW_DEV_BYPASS = '1';
+  process.env.DEV_BYPASS_TOKEN = 'mock-random-dev-token-9988';
+
+  const app = express();
+  app.use('/api/voice', voiceRouter);
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const port = (server.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}/api/voice`;
 
   try {
-    process.env.NODE_ENV = 'development';
-    process.env.ALLOW_DEV_BYPASS = '1';
-    process.env.DEV_BYPASS_TOKEN = 'mock-random-dev-token-9988';
-
-    // Helper simulating /api/voice/dev-token handler logic
-    function handleDevTokenRequest(remoteAddress?: string) {
-      const isDev = isLocalhostDevRequest({ remoteAddress });
-      if (!isDev) {
-        return { status: 403, error: 'forbidden' };
-      }
-      const token = getDevBypassToken();
-      if (!token) {
-        return { status: 503, error: 'not_configured' };
-      }
-      return { status: 200, token };
-    }
-
-    // 1. Success case: development + localhost + token set
-    const okRes = handleDevTokenRequest('127.0.0.1');
+    // 1. Success case: real HTTP call from loopback socket in development with valid token
+    const okRes = await fetch(`${baseUrl}/dev-token`);
     assert.equal(okRes.status, 200);
-    assert.equal(okRes.token, 'mock-random-dev-token-9988');
-
-    // IPv6 loopback also succeeds
-    assert.equal(handleDevTokenRequest('::1').status, 200);
-    assert.equal(handleDevTokenRequest('::ffff:127.0.0.1').status, 200);
+    const okData = (await okRes.json()) as any;
+    assert.equal(okData.token, 'mock-random-dev-token-9988');
 
     // 2. Fails in production (403 forbidden)
     process.env.NODE_ENV = 'production';
-    const prodRes = handleDevTokenRequest('127.0.0.1');
+    const prodRes = await fetch(`${baseUrl}/dev-token`);
     assert.equal(prodRes.status, 403);
-    assert.equal(prodRes.error, 'forbidden');
-    // Paired success: restore development
+    const prodData = (await prodRes.json()) as any;
+    assert.equal(prodData.error?.code, 'forbidden');
+    // Paired success: restore development mode
     process.env.NODE_ENV = 'development';
-    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+    const restoreDevRes = await fetch(`${baseUrl}/dev-token`);
+    assert.equal(restoreDevRes.status, 200);
 
-    // 3. Fails from non-local address (403 forbidden)
-    const remoteRes = handleDevTokenRequest('198.51.100.44');
-    assert.equal(remoteRes.status, 403);
-    assert.equal(remoteRes.error, 'forbidden');
-    // Paired success: local address
-    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
-
-    // 4. Fails when ALLOW_DEV_BYPASS is unset or not '1'
+    // 3. Fails when ALLOW_DEV_BYPASS is unset or not '1'
     delete process.env.ALLOW_DEV_BYPASS;
-    assert.equal(handleDevTokenRequest('127.0.0.1').status, 403);
+    const noAllowRes = await fetch(`${baseUrl}/dev-token`);
+    assert.equal(noAllowRes.status, 403);
     process.env.ALLOW_DEV_BYPASS = '0';
-    assert.equal(handleDevTokenRequest('127.0.0.1').status, 403);
+    assert.equal((await fetch(`${baseUrl}/dev-token`)).status, 403);
     // Paired success: restore ALLOW_DEV_BYPASS = '1'
     process.env.ALLOW_DEV_BYPASS = '1';
-    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+    assert.equal((await fetch(`${baseUrl}/dev-token`)).status, 200);
 
-    // 5. Fails when DEV_BYPASS_TOKEN is unset or empty (503 not_configured)
+    // 4. Fails when DEV_BYPASS_TOKEN is unset or empty (503 not_configured)
     delete process.env.DEV_BYPASS_TOKEN;
-    const noTokenRes = handleDevTokenRequest('127.0.0.1');
+    const noTokenRes = await fetch(`${baseUrl}/dev-token`);
     assert.equal(noTokenRes.status, 503);
-    assert.equal(noTokenRes.error, 'not_configured');
+    const noTokenData = (await noTokenRes.json()) as any;
+    assert.equal(noTokenData.error?.code, 'not_configured');
     // Paired success: restore token
-    process.env.DEV_BYPASS_TOKEN = 'restored-token';
-    assert.equal(handleDevTokenRequest('127.0.0.1').status, 200);
+    process.env.DEV_BYPASS_TOKEN = 'mock-random-dev-token-9988';
+    assert.equal((await fetch(`${baseUrl}/dev-token`)).status, 200);
+
+    // 5. Test real route handler directly with external mock socket address
+    // Calling route handler directly to verify remote non-local socket rejection
+    const mockReq = { socket: { remoteAddress: '198.51.100.44' } } as any;
+    let capturedStatus = 0;
+    let capturedBody: any = null;
+    const mockRes = {
+      status(code: number) {
+        capturedStatus = code;
+        return this;
+      },
+      json(body: any) {
+        capturedBody = body;
+        return this;
+      },
+    } as any;
+
+    (voiceRouter as any).handle({ ...mockReq, url: '/dev-token', method: 'GET' }, mockRes, () => {});
+    assert.equal(capturedStatus, 403);
+    assert.equal(capturedBody?.error?.code, 'forbidden');
   } finally {
+    server.close();
     process.env = origEnv;
   }
 });

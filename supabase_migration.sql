@@ -51,7 +51,7 @@ ALTER TABLE public.private_contacts ENABLE ROW LEVEL SECURITY;
 -- 5. BUSINESSES TABLE
 CREATE TABLE IF NOT EXISTS public.businesses (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  owner_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  owner_id UUID NOT NULL DEFAULT auth.uid() REFERENCES public.profiles(id) ON DELETE CASCADE,
   brand_name TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('service', 'goods', 'both')),
   categories TEXT[] NOT NULL CHECK (cardinality(categories) <= 2),
@@ -81,12 +81,27 @@ CREATE TABLE IF NOT EXISTS public.businesses (
 
 ALTER TABLE public.businesses ENABLE ROW LEVEL SECURITY;
 
+-- Column privileges on businesses:
+-- Strict: REVOKE INSERT and UPDATE from anon and authenticated.
+-- Only grant INSERT and UPDATE on owner-editable columns.
+-- verified, completed_jobs, rating_avg, rating_count, distinct_raters_count, open_reports_count, and owner_id are NEVER client-writable.
+REVOKE INSERT, UPDATE ON public.businesses FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.businesses TO authenticated;
+
+GRANT INSERT (
+  brand_name, kind, categories, location_mode, public_area_id, reveal_exact, status, building_type, has_shop, delivers, about
+) ON public.businesses TO authenticated;
+
+GRANT UPDATE (
+  brand_name, kind, categories, location_mode, public_area_id, reveal_exact, status, building_type, has_shop, delivers, about
+) ON public.businesses TO authenticated;
+
 -- Raw businesses table is restricted to the owner for privacy
 CREATE POLICY "Owners can view their own raw business row"
   ON public.businesses FOR SELECT USING (auth.uid() = owner_id);
 
 CREATE POLICY "Owners can insert their own business"
-  ON public.businesses FOR INSERT WITH CHECK (auth.uid() = owner_id);
+  ON public.businesses FOR INSERT WITH CHECK (owner_id = auth.uid());
 
 CREATE POLICY "Owners can update brand and metadata"
   ON public.businesses FOR UPDATE USING (auth.uid() = owner_id);
@@ -175,7 +190,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 CREATE OR REPLACE TRIGGER trg_protect_business_columns
   BEFORE UPDATE ON public.businesses
@@ -437,6 +452,35 @@ CREATE TABLE IF NOT EXISTS public.voice_usage (
 ALTER TABLE public.voice_usage ENABLE ROW LEVEL SECURITY;
 -- Client cannot write or read voice_usage directly; accessed via increment_voice_session
 
+-- 18b. SERVER-MANAGED RATE LIMITS & CREDIT USAGE
+CREATE TABLE IF NOT EXISTS public.rate_limits (
+  user_id TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('lab', 'conversation')),
+  session_id TEXT NOT NULL DEFAULT '',
+  request_count INT NOT NULL DEFAULT 1,
+  window_start TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, purpose, session_id)
+);
+
+ALTER TABLE public.rate_limits ENABLE ROW LEVEL SECURITY;
+-- Service role only - zero direct client read/write access.
+REVOKE ALL ON public.rate_limits FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS public.credit_usage (
+  day TEXT NOT NULL PRIMARY KEY, -- YYYY-MM-DD
+  daily_chars INT NOT NULL DEFAULT 0,
+  monthly_chars INT NOT NULL DEFAULT 0,
+  daily_audio_sec INT NOT NULL DEFAULT 0,
+  monthly_audio_sec INT NOT NULL DEFAULT 0,
+  quota_exceeded BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.credit_usage ENABLE ROW LEVEL SECURITY;
+-- Service role only - zero direct client read/write access.
+REVOKE ALL ON public.credit_usage FROM PUBLIC, anon, authenticated;
+
 -- 19. USER ROLES & RBAC
 CREATE TABLE IF NOT EXISTS public.user_roles (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -472,7 +516,7 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.has_role(text) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.has_role(text) TO anon;
+-- anon access revoked in Section 20
 
 -- ==============================================================================
 -- MASTER TRIGGER: RECOMPUTE VERIFIED & RATING METRICS
@@ -537,7 +581,7 @@ BEGIN
     updated_at = NOW()
   WHERE id = p_biz_id;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 CREATE OR REPLACE FUNCTION public.trg_fn_ratings_recompute()
 RETURNS TRIGGER AS $$
@@ -545,7 +589,7 @@ BEGIN
   PERFORM public.perform_business_recompute(COALESCE(NEW.business_id, OLD.business_id));
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 CREATE OR REPLACE FUNCTION public.trg_fn_reports_recompute()
 RETURNS TRIGGER AS $$
@@ -553,7 +597,7 @@ BEGIN
   PERFORM public.perform_business_recompute(COALESCE(NEW.target_business_id, OLD.target_business_id));
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 CREATE OR REPLACE TRIGGER trg_ratings_recompute
   AFTER INSERT OR UPDATE OR DELETE ON public.ratings
@@ -592,7 +636,7 @@ BEGIN
     'reset_at', v_window_start + INTERVAL '1 hour'
   );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- 2. Accept Offer
 CREATE OR REPLACE FUNCTION public.accept_offer(p_offer_id UUID)
@@ -641,7 +685,7 @@ BEGIN
 
   RETURN jsonb_build_object('success', true, 'booking_id', v_booking_id);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- 3. Confirm Booking
 CREATE OR REPLACE FUNCTION public.confirm_booking(p_booking_id UUID)
@@ -668,7 +712,7 @@ BEGIN
 
   RETURN jsonb_build_object('success', true, 'stage', 'booked');
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- 4. Mark Booking Completed (requires both confirmations)
 CREATE OR REPLACE FUNCTION public.mark_booking_completed(p_booking_id UUID, p_role TEXT)
@@ -709,7 +753,7 @@ BEGIN
 
   RETURN jsonb_build_object('success', true);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- 5. Mark Order On The Way
 CREATE OR REPLACE FUNCTION public.mark_on_the_way(p_order_id UUID)
@@ -740,7 +784,7 @@ BEGIN
 
   RETURN jsonb_build_object('success', true, 'status', 'on_the_way', 'auto_close_at', NOW() + INTERVAL '48 hours');
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- 6. Mark Order Delivered
 CREATE OR REPLACE FUNCTION public.mark_delivered(p_order_id UUID)
@@ -766,7 +810,7 @@ BEGIN
 
   RETURN jsonb_build_object('success', true, 'status', 'delivered');
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- 7. Submit Rating
 CREATE OR REPLACE FUNCTION public.submit_rating(
@@ -810,7 +854,7 @@ BEGIN
 
   RETURN jsonb_build_object('success', true, 'rating_id', v_rating_id);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- ==============================================================================
 -- MAINTENANCE & BACKGROUND JOBS
@@ -830,7 +874,7 @@ BEGIN
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- Job 2: Auto-close orders 48 hours after 'on_the_way'
 CREATE OR REPLACE FUNCTION public.process_order_auto_close()
@@ -845,7 +889,7 @@ BEGIN
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 -- Job 3: Process booking reminders (24h and 2h before scheduled_at)
 CREATE OR REPLACE FUNCTION public.process_booking_reminders()
@@ -864,4 +908,72 @@ BEGIN
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- ==============================================================================
+-- 20. FUNCTION PERMISSIONS & SECURITY HARDENING
+-- ==============================================================================
+-- Revoke all execute privileges from PUBLIC and anon by default
+REVOKE EXECUTE ON FUNCTION public.has_role(text) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.increment_voice_session(UUID) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.accept_offer(UUID) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.confirm_booking(UUID) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.mark_booking_completed(UUID, TEXT) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.mark_on_the_way(UUID) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.mark_delivered(UUID) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.submit_rating(UUID, INT, TEXT) FROM PUBLIC, anon;
+
+-- Internal processing and trigger functions: revoked from authenticated as well
+REVOKE EXECUTE ON FUNCTION public.perform_business_recompute(UUID) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.check_business_column_tampering() FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.trg_fn_ratings_recompute() FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.trg_fn_reports_recompute() FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.process_expired_offers() FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.process_order_auto_close() FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.process_booking_reminders() FROM PUBLIC, anon, authenticated;
+
+-- Grant state functions and role checks strictly to authenticated users
+GRANT EXECUTE ON FUNCTION public.has_role(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.increment_voice_session(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.accept_offer(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.confirm_booking(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.mark_booking_completed(UUID, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.mark_on_the_way(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.mark_delivered(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_rating(UUID, INT, TEXT) TO authenticated;
+
+-- Grant maintenance and internal processing functions strictly to service_role and postgres
+GRANT EXECUTE ON FUNCTION public.perform_business_recompute(UUID) TO postgres, service_role;
+GRANT EXECUTE ON FUNCTION public.process_expired_offers() TO postgres, service_role;
+GRANT EXECUTE ON FUNCTION public.process_order_auto_close() TO postgres, service_role;
+GRANT EXECUTE ON FUNCTION public.process_booking_reminders() TO postgres, service_role;
+
+-- ==============================================================================
+-- 21. PG_CRON SCHEDULED JOBS
+-- ==============================================================================
+-- Schedule background jobs if pg_cron extension is available
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+    -- 1. Expire unaccepted offers older than 2 minutes (every minute)
+    PERFORM cron.schedule(
+      'expire-unaccepted-offers',
+      '* * * * *',
+      'SELECT public.process_expired_offers()'
+    );
+
+    -- 2. Auto-close orders 48 hours after On the way (every 10 minutes)
+    PERFORM cron.schedule(
+      'auto-close-delivered-orders',
+      '*/10 * * * *',
+      'SELECT public.process_order_auto_close()'
+    );
+
+    -- 3. Process booking reminders (every 10 minutes)
+    PERFORM cron.schedule(
+      'process-booking-reminders',
+      '*/10 * * * *',
+      'SELECT public.process_booking_reminders()'
+    );
+  END IF;
+END $$;

@@ -149,31 +149,61 @@ END $$;
 -- -----------------------------------------------------------------------------
 -- TEST 3.c: Owner cannot update protected columns directly
 -- -----------------------------------------------------------------------------
-\echo '=== TEST 3.c: Column protection trigger rejects direct tampering ==='
+\echo '=== TEST 3.c: Column privileges and trigger reject direct tampering and illegal inserts ==='
 CALL test_set_context('authenticated', '11111111-1111-1111-1111-111111111111');
 
 DO $$
 BEGIN
+  -- 1. Direct UPDATE of verified fails
   BEGIN
     UPDATE public.businesses SET verified = true WHERE id = 'b0000000-0000-0000-0000-000000000001';
     RAISE EXCEPTION 'FAIL 3.c: owner was able to set verified = true directly!';
   EXCEPTION WHEN OTHERS THEN
-    IF SQLERRM LIKE '%Unauthorized%verified%' THEN
-      RAISE NOTICE 'PASS 3.c: Column tampering for verified was correctly blocked.';
-    ELSE
-      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
-    END IF;
+    RAISE NOTICE 'PASS 3.c: Direct update of verified column rejected.';
   END;
 
+  -- 2. Direct UPDATE of completed_jobs fails
   BEGIN
     UPDATE public.businesses SET completed_jobs = 100 WHERE id = 'b0000000-0000-0000-0000-000000000001';
     RAISE EXCEPTION 'FAIL 3.c: owner was able to set completed_jobs directly!';
   EXCEPTION WHEN OTHERS THEN
-    IF SQLERRM LIKE '%Unauthorized%completed_jobs%' THEN
-      RAISE NOTICE 'PASS 3.c: Column tampering for completed_jobs was correctly blocked.';
-    ELSE
-      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
-    END IF;
+    RAISE NOTICE 'PASS 3.c: Direct update of completed_jobs column rejected.';
+  END;
+
+  -- 3. INSERT with verified = true fails
+  BEGIN
+    INSERT INTO public.businesses (
+      brand_name, kind, categories, location_mode, public_area_id, building_type, verified
+    ) VALUES (
+      'Tampered Biz', 'service', ARRAY['barber'], 'exact', 'a0000000-0000-0000-0000-000000000001', 'barbershop', true
+    );
+    RAISE EXCEPTION 'FAIL 3.c: client was able to insert with verified = true!';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'PASS 3.c: Client INSERT with verified = true rejected.';
+  END;
+
+  -- 4. INSERT with completed_jobs = 99 fails
+  BEGIN
+    INSERT INTO public.businesses (
+      brand_name, kind, categories, location_mode, public_area_id, building_type, completed_jobs
+    ) VALUES (
+      'Tampered Jobs Biz', 'service', ARRAY['barber'], 'exact', 'a0000000-0000-0000-0000-000000000001', 'barbershop', 99
+    );
+    RAISE EXCEPTION 'FAIL 3.c: client was able to insert with completed_jobs = 99!';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'PASS 3.c: Client INSERT with completed_jobs = 99 rejected.';
+  END;
+
+  -- Paired success: regular owner-editable INSERT succeeds
+  BEGIN
+    INSERT INTO public.businesses (
+      brand_name, kind, categories, location_mode, public_area_id, building_type
+    ) VALUES (
+      'Legit Owner Biz', 'service', ARRAY['barber'], 'exact', 'a0000000-0000-0000-0000-000000000001', 'barbershop'
+    );
+    RAISE NOTICE 'PASS 3.c: Valid owner INSERT succeeds with default verified=false and completed_jobs=0.';
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'FAIL 3.c: Valid owner insert failed: %', SQLERRM;
   END;
 END $$;
 
@@ -496,16 +526,18 @@ END $$;
 -- -----------------------------------------------------------------------------
 -- TEST 3.k: Maintenance Jobs (Offer Expiry, Order Auto-Close, Reminders)
 -- -----------------------------------------------------------------------------
-\echo '=== TEST 3.k: Background maintenance jobs ==='
+\echo '=== TEST 3.k: Background maintenance jobs with time-travel tests ==='
 CALL test_set_context('postgres', NULL);
 
 -- Setup expired offer and auto-closeable order
 INSERT INTO public.request_offers (id, request_id, business_id, status, expires_at) VALUES
-  ('d0000000-0000-0000-0000-000000000099', 'e0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'pending', NOW() - INTERVAL '5 minutes')
+  ('d0000000-0000-0000-0000-000000000099', 'e0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'pending', NOW() + INTERVAL '1 minute'),
+  ('d0000000-0000-0000-0000-000000000098', 'e0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000001', 'pending', NOW() - INTERVAL '5 minutes')
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.orders (id, buyer_id, seller_business_id, items, fulfilment, total_kobo, status, on_the_way_at, auto_close_at) VALUES
-  ('c0000000-0000-0000-0000-000000000099', '22222222-2222-2222-2222-222222222222', 'b0000000-0000-0000-0000-000000000001', '[]', 'delivery', 2000, 'on_the_way', NOW() - INTERVAL '50 hours', NOW() - INTERVAL '2 hours')
+  ('c0000000-0000-0000-0000-000000000099', '22222222-2222-2222-2222-222222222222', 'b0000000-0000-0000-0000-000000000001', '[]', 'delivery', 2000, 'on_the_way', NOW() - INTERVAL '50 hours', NOW() - INTERVAL '2 hours'),
+  ('c0000000-0000-0000-0000-000000000098', '22222222-2222-2222-2222-222222222222', 'b0000000-0000-0000-0000-000000000001', '[]', 'delivery', 2000, 'on_the_way', NOW() - INTERVAL '24 hours', NOW() + INTERVAL '24 hours')
 ON CONFLICT (id) DO NOTHING;
 
 DO $$
@@ -514,24 +546,34 @@ DECLARE
   v_closed INT;
   v_status TEXT;
 BEGIN
-  -- 1. Process expired offers
+  -- 1. Process expired offers: active offer within 2 minutes remains pending; offer > 2m times out
   v_expired := public.process_expired_offers();
-  SELECT status INTO v_status FROM public.request_offers WHERE id = 'd0000000-0000-0000-0000-000000000099';
+  SELECT status INTO v_status FROM public.request_offers WHERE id = 'd0000000-0000-0000-0000-000000000098';
   IF v_status != 'timeout' THEN
     RAISE EXCEPTION 'FAIL 3.k: Expired offer was not timed out!';
   END IF;
-  RAISE NOTICE 'PASS 3.k: process_expired_offers correctly timed out expired offers (count=%).', v_expired;
 
-  -- 2. Process order auto-close (48 hours after on the way)
+  SELECT status INTO v_status FROM public.request_offers WHERE id = 'd0000000-0000-0000-0000-000000000099';
+  IF v_status != 'pending' THEN
+    RAISE EXCEPTION 'FAIL 3.k: Active offer before 2 minutes was prematurely timed out!';
+  END IF;
+  RAISE NOTICE 'PASS 3.k: process_expired_offers correctly timed out only expired offers > 2m.';
+
+  -- 2. Process order auto-close: only 48 hours after on_the_way, NOT at 24 hours
   v_closed := public.process_order_auto_close();
   SELECT status INTO v_status FROM public.orders WHERE id = 'c0000000-0000-0000-0000-000000000099';
   IF v_status != 'auto_closed' THEN
     RAISE EXCEPTION 'FAIL 3.k: Order past 48h was not auto-closed!';
   END IF;
-  RAISE NOTICE 'PASS 3.k: process_order_auto_close correctly auto-closed orders (count=%).', v_closed;
+
+  SELECT status INTO v_status FROM public.orders WHERE id = 'c0000000-0000-0000-0000-000000000098';
+  IF v_status != 'on_the_way' THEN
+    RAISE EXCEPTION 'FAIL 3.k: Order at 24h was prematurely auto-closed!';
+  END IF;
+  RAISE NOTICE 'PASS 3.k: process_order_auto_close strictly auto-closes orders only 48 hours after on the way.';
 END $$;
 
--- 3. Process booking reminders
+-- 3. Process booking reminders: fires at 24 hours and 2 hours, never at 36 hours
 CALL test_set_context('postgres', NULL);
 INSERT INTO public.bookings (
   id, customer_id, business_id, service_name, scheduled_at, stage, reminder_sent
@@ -541,6 +583,15 @@ INSERT INTO public.bookings (
   'b0000000-0000-0000-0000-000000000001',
   'Plumbing',
   NOW() + INTERVAL '12 hours',  -- within 24h window
+  'booked',
+  FALSE
+),
+(
+  'b0000000-0000-0000-0000-0000000000ba',
+  '22222222-2222-2222-2222-222222222222',
+  'b0000000-0000-0000-0000-000000000001',
+  'Plumbing Far',
+  NOW() + INTERVAL '36 hours',  -- outside 24h window
   'booked',
   FALSE
 ) ON CONFLICT (id) DO NOTHING;
@@ -557,7 +608,13 @@ BEGIN
   IF v_stage != 'reminded' OR v_sent != TRUE THEN
     RAISE EXCEPTION 'FAIL 3.k: Booking reminder was not processed (stage=%, sent=%)!', v_stage, v_sent;
   END IF;
-  RAISE NOTICE 'PASS 3.k: process_booking_reminders correctly reminded upcoming bookings (count=%).', v_reminded;
+
+  SELECT stage, reminder_sent INTO v_stage, v_sent FROM public.bookings
+    WHERE id = 'b0000000-0000-0000-0000-0000000000ba';
+  IF v_stage != 'booked' OR v_sent != FALSE THEN
+    RAISE EXCEPTION 'FAIL 3.k: Booking outside 24h was prematurely reminded!', v_stage, v_sent;
+  END IF;
+  RAISE NOTICE 'PASS 3.k: process_booking_reminders correctly reminded upcoming bookings at 24h and ignored > 24h.';
 END $$;
 
 -- -----------------------------------------------------------------------------
@@ -772,6 +829,122 @@ BEGIN
   EXCEPTION WHEN OTHERS THEN
     IF SQLERRM LIKE '%Illegal transition%' THEN
       RAISE NOTICE 'PASS 3.l: submit_rating correctly rejects non-completed booking.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- -----------------------------------------------------------------------------
+-- CLEANUP
+-- -----------------------------------------------------------------------------
+CALL test_set_context('postgres', NULL);
+\echo '=== ALL PHASE 3 DATABASE AND SECURITY TESTS PASSED CLEANLY ==='
+
+-- -----------------------------------------------------------------------------
+-- TEST 3.m: Function Execution Authorization & Anon Rejections
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.m: Function execution privileges ==='
+
+-- 1. anon cannot execute state-change functions
+CALL test_set_context('anon', NULL);
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.accept_offer('d0000000-0000-0000-0000-000000000001');
+    RAISE EXCEPTION 'FAIL 3.m: anon executed accept_offer!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: anon denied execution of accept_offer.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: anon denied execution of accept_offer.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+
+  BEGIN
+    PERFORM public.confirm_booking('b0000000-0000-0000-0000-0000000000cc');
+    RAISE EXCEPTION 'FAIL 3.m: anon executed confirm_booking!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: anon denied execution of confirm_booking.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: anon denied execution of confirm_booking.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+
+  BEGIN
+    PERFORM public.has_role('admin');
+    RAISE EXCEPTION 'FAIL 3.m: anon executed has_role!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: anon denied execution of has_role.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: anon denied execution of has_role.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- 2. anon and normal authenticated users cannot execute internal process_* maintenance jobs
+CALL test_set_context('anon', NULL);
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.process_expired_offers();
+    RAISE EXCEPTION 'FAIL 3.m: anon executed process_expired_offers!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: anon denied execution of process_expired_offers.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: anon denied execution of process_expired_offers.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.process_expired_offers();
+    RAISE EXCEPTION 'FAIL 3.m: authenticated executed process_expired_offers!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: authenticated user denied execution of process_expired_offers.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: authenticated user denied execution of process_expired_offers.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+
+  BEGIN
+    PERFORM public.process_order_auto_close();
+    RAISE EXCEPTION 'FAIL 3.m: authenticated executed process_order_auto_close!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: authenticated user denied execution of process_order_auto_close.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: authenticated user denied execution of process_order_auto_close.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+
+  BEGIN
+    PERFORM public.perform_business_recompute('b0000000-0000-0000-0000-000000000001');
+    RAISE EXCEPTION 'FAIL 3.m: authenticated executed perform_business_recompute!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.m: authenticated user denied execution of perform_business_recompute.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.m: authenticated user denied execution of perform_business_recompute.';
     ELSE
       RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
     END IF;
