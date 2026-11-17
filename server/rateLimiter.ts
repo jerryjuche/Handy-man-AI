@@ -149,6 +149,53 @@ export function checkUserRateLimit(
   };
 }
 
+/**
+ * Async rate limiter that invokes Supabase atomic RPC when configured with caller's own token.
+ * Falls back to local disk persistence for local development.
+ */
+export async function checkUserRateLimitAsync(
+  userId: string,
+  purpose: RateLimitPurpose = 'lab',
+  sessionId?: string,
+  authHeader?: string
+): Promise<RateLimitResult> {
+  const url = process.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const anonKey = process.env.SUPABASE_ANON_KEY;
+
+  if (url && anonKey && authHeader && !authHeader.includes('mock-random-dev-token')) {
+    try {
+      const res = await fetch(`${url}/rest/v1/rpc/record_rate_limit_turn`, {
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          p_purpose: purpose,
+          p_session_id: sessionId || '',
+        }),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        return {
+          allowed: Boolean(data.allowed),
+          remaining: Number(data.remaining) || 0,
+          retryAfterSeconds: Number(data.retry_after_seconds) || 0,
+          errorReason: data.allowed
+            ? undefined
+            : `Voice rate limit exceeded. Please wait ${data.retry_after_seconds}s before retrying.`,
+        };
+      }
+    } catch {
+      // Fallback to local storage on network/connection failure
+    }
+  }
+
+  return checkUserRateLimit(userId, purpose, sessionId);
+}
+
 export function resetRateLimitsForTests(): void {
   store = { users: {} };
   saveStore();

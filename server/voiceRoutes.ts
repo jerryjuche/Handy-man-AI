@@ -6,7 +6,7 @@ import {
   requireAdmin,
   verifyUser,
 } from './admin';
-import { checkUserRateLimit, RateLimitPurpose } from './rateLimiter';
+import { checkUserRateLimit, checkUserRateLimitAsync, RateLimitPurpose } from './rateLimiter';
 import { getCreditGuardStatus } from './creditGuard';
 import {
   MAX_AUDIO_BYTES,
@@ -99,7 +99,7 @@ async function authenticateAndRateLimit(
   }
 
   const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
-  const rateCheck = checkUserRateLimit(userId, purpose, sessionId);
+  const rateCheck = await checkUserRateLimitAsync(userId, purpose, sessionId, authHeader);
   if (!rateCheck.allowed) {
     res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
     sendError(

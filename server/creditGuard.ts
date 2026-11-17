@@ -240,3 +240,56 @@ export function getCreditGuardStatus(): {
     isQuotaExceeded: state.isQuotaExceeded,
   };
 }
+
+/**
+ * Async credit guard that invokes Supabase atomic RPC when configured with caller's own token.
+ * Falls back to local disk persistence for local development.
+ */
+export async function recordCreditUsageAsync(
+  chars = 0,
+  audioSec = 0,
+  authHeader?: string
+): Promise<{ allowed: boolean; reason?: string }> {
+  const url = process.env.SUPABASE_URL?.replace(/\/+$/, '');
+  const anonKey = process.env.SUPABASE_ANON_KEY;
+
+  if (url && anonKey && authHeader && !authHeader.includes('mock-random-dev-token')) {
+    try {
+      const res = await fetch(`${url}/rest/v1/rpc/record_credit_usage_atomic`, {
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          p_chars: chars,
+          p_audio_sec: audioSec,
+          p_daily_char_cap: getDailyCap(),
+          p_monthly_char_cap: getMonthlyCap(),
+          p_daily_audio_cap: getDailyAudioSecCap(),
+          p_monthly_audio_cap: getMonthlyAudioSecCap(),
+        }),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        return {
+          allowed: Boolean(data.allowed),
+          reason: data.reason,
+        };
+      }
+    } catch {
+      // Fall back to local check on network/connection failure
+    }
+  }
+
+  // Local fallback
+  try {
+    if (chars > 0) checkCreditGuard(chars);
+    if (audioSec > 0) checkSttCreditGuard(audioSec);
+    return { allowed: true };
+  } catch (err: any) {
+    return { allowed: false, reason: err?.message };
+  }
+}
