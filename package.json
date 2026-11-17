@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/rules.test.ts src/features/matching/matching.test.ts src/core/domain/stateMachines.test.ts src/core/domain/speech.test.ts server/elevenlabs.test.ts server/securityAndLimits.test.ts",
+    "test": "tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\"",
     "voice:smoke": "tsx scripts/voice-smoke.ts",
     "verify": "npm run lint && npm run test && npm run build"
   },
