@@ -531,6 +531,253 @@ BEGIN
   RAISE NOTICE 'PASS 3.k: process_order_auto_close correctly auto-closed orders (count=%).', v_closed;
 END $$;
 
+-- 3. Process booking reminders
+CALL test_set_context('postgres', NULL);
+INSERT INTO public.bookings (
+  id, customer_id, business_id, service_name, scheduled_at, stage, reminder_sent
+) VALUES (
+  'b0000000-0000-0000-0000-0000000000bb',
+  '22222222-2222-2222-2222-222222222222',
+  'b0000000-0000-0000-0000-000000000001',
+  'Plumbing',
+  NOW() + INTERVAL '12 hours',  -- within 24h window
+  'booked',
+  FALSE
+) ON CONFLICT (id) DO NOTHING;
+
+DO $$
+DECLARE
+  v_reminded INT;
+  v_stage TEXT;
+  v_sent BOOLEAN;
+BEGIN
+  v_reminded := public.process_booking_reminders();
+  SELECT stage, reminder_sent INTO v_stage, v_sent FROM public.bookings
+    WHERE id = 'b0000000-0000-0000-0000-0000000000bb';
+  IF v_stage != 'reminded' OR v_sent != TRUE THEN
+    RAISE EXCEPTION 'FAIL 3.k: Booking reminder was not processed (stage=%, sent=%)!', v_stage, v_sent;
+  END IF;
+  RAISE NOTICE 'PASS 3.k: process_booking_reminders correctly reminded upcoming bookings (count=%).', v_reminded;
+END $$;
+
+-- -----------------------------------------------------------------------------
+-- TEST 3.l: confirm_booking, mark_delivered, and submit_rating authorization
+-- (These were missing from the original test suite and are added to close gaps.)
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.l: Additional workflow authorization tests ==='
+CALL test_set_context('postgres', NULL);
+
+-- Create a booking in 'quote' stage for confirm_booking tests
+INSERT INTO public.bookings (
+  id, customer_id, business_id, service_name, scheduled_at, stage
+) VALUES (
+  'b0000000-0000-0000-0000-0000000000cc',
+  '22222222-2222-2222-2222-222222222222',
+  'b0000000-0000-0000-0000-000000000001',
+  'Wiring',
+  NOW() + INTERVAL '2 days',
+  'quote'
+) ON CONFLICT (id) DO NOTHING;
+
+-- 1. confirm_booking: User C (non-participant) cannot confirm
+CALL test_set_context('authenticated', '33333333-3333-3333-3333-333333333333');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.confirm_booking('b0000000-0000-0000-0000-0000000000cc');
+    RAISE EXCEPTION 'FAIL 3.l: Non-participant User C confirmed a booking!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Unauthorized%' THEN
+      RAISE NOTICE 'PASS 3.l: Non-participant rejected by confirm_booking.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error in confirm_booking: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- Customer (User B) can confirm
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+DECLARE
+  v_res JSONB;
+  v_stage TEXT;
+BEGIN
+  v_res := public.confirm_booking('b0000000-0000-0000-0000-0000000000cc');
+  IF (v_res->>'success')::boolean != true THEN
+    RAISE EXCEPTION 'FAIL 3.l: confirm_booking failed for customer!';
+  END IF;
+  SELECT stage INTO v_stage FROM public.bookings WHERE id = 'b0000000-0000-0000-0000-0000000000cc';
+  IF v_stage != 'booked' THEN
+    RAISE EXCEPTION 'FAIL 3.l: stage should be booked after confirm, got %', v_stage;
+  END IF;
+  RAISE NOTICE 'PASS 3.l: confirm_booking succeeded for booking customer.';
+END $$;
+
+-- 2. confirm_booking: illegal transition from 'booked' stage
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.confirm_booking('b0000000-0000-0000-0000-0000000000cc');
+    RAISE EXCEPTION 'FAIL 3.l: confirm_booking allowed from booked stage!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Illegal transition%' THEN
+      RAISE NOTICE 'PASS 3.l: confirm_booking correctly rejects from booked stage.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- 3. mark_delivered: non-participant cannot mark delivered
+-- First make an order that is on_the_way
+CALL test_set_context('postgres', NULL);
+INSERT INTO public.orders (id, buyer_id, seller_business_id, items, fulfilment, total_kobo, status, on_the_way_at) VALUES
+  ('c0000000-0000-0000-0000-000000000002', '22222222-2222-2222-2222-222222222222', 'b0000000-0000-0000-0000-000000000001', '[]', 'pickup', 10000, 'on_the_way', NOW())
+ON CONFLICT (id) DO NOTHING;
+
+CALL test_set_context('authenticated', '33333333-3333-3333-3333-333333333333'); -- User C (non-participant)
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.mark_delivered('c0000000-0000-0000-0000-000000000002');
+    RAISE EXCEPTION 'FAIL 3.l: Non-participant User C marked order delivered!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Unauthorized%' THEN
+      RAISE NOTICE 'PASS 3.l: Non-participant rejected by mark_delivered.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- Buyer (User B) can mark delivered
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+DECLARE
+  v_res JSONB;
+  v_status TEXT;
+BEGIN
+  v_res := public.mark_delivered('c0000000-0000-0000-0000-000000000002');
+  IF (v_res->>'success')::boolean != true THEN
+    RAISE EXCEPTION 'FAIL 3.l: mark_delivered failed for buyer!';
+  END IF;
+  SELECT status INTO v_status FROM public.orders WHERE id = 'c0000000-0000-0000-0000-000000000002';
+  IF v_status != 'delivered' THEN
+    RAISE EXCEPTION 'FAIL 3.l: order status should be delivered, got %', v_status;
+  END IF;
+  RAISE NOTICE 'PASS 3.l: mark_delivered succeeded for buyer.';
+END $$;
+
+-- Illegal transition: mark_delivered on a delivered order
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.mark_delivered('c0000000-0000-0000-0000-000000000002');
+    RAISE EXCEPTION 'FAIL 3.l: mark_delivered allowed on already-delivered order!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Illegal transition%' THEN
+      RAISE NOTICE 'PASS 3.l: mark_delivered correctly rejects from delivered status.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- 4. submit_rating: non-customer cannot rate
+CALL test_set_context('postgres', NULL);
+-- Use the booking from test 3.i that reached 'completed'
+-- Create a fresh completed booking for rating tests
+INSERT INTO public.bookings (
+  id, customer_id, business_id, service_name, scheduled_at, stage
+) VALUES (
+  'b0000000-0000-0000-0000-0000000000dd',
+  '22222222-2222-2222-2222-222222222222',
+  'b0000000-0000-0000-0000-000000000001',
+  'Fix Switch',
+  NOW(),
+  'completed'
+) ON CONFLICT (id) DO NOTHING;
+
+-- User C (not the booking customer) tries to rate
+CALL test_set_context('authenticated', '33333333-3333-3333-3333-333333333333');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.submit_rating('b0000000-0000-0000-0000-0000000000dd', 5, 'Great work');
+    RAISE EXCEPTION 'FAIL 3.l: Non-customer User C submitted a rating!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Unauthorized%' THEN
+      RAISE NOTICE 'PASS 3.l: Non-customer rejected by submit_rating.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- Customer (User B) rates successfully
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+DECLARE
+  v_res JSONB;
+  v_stage TEXT;
+BEGIN
+  v_res := public.submit_rating('b0000000-0000-0000-0000-0000000000dd', 4, 'Good job');
+  IF (v_res->>'success')::boolean != true THEN
+    RAISE EXCEPTION 'FAIL 3.l: submit_rating failed for customer!';
+  END IF;
+  SELECT stage INTO v_stage FROM public.bookings WHERE id = 'b0000000-0000-0000-0000-0000000000dd';
+  IF v_stage != 'rated' THEN
+    RAISE EXCEPTION 'FAIL 3.l: booking stage should be rated, got %', v_stage;
+  END IF;
+  RAISE NOTICE 'PASS 3.l: submit_rating succeeded for booking customer.';
+END $$;
+
+-- Double rating must be rejected
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.submit_rating('b0000000-0000-0000-0000-0000000000dd', 5, 'Double rate');
+    RAISE EXCEPTION 'FAIL 3.l: submit_rating allowed a double rating!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Already rated%' THEN
+      RAISE NOTICE 'PASS 3.l: Double rating correctly rejected.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- Rating a non-completed booking must be rejected
+CALL test_set_context('postgres', NULL);
+INSERT INTO public.bookings (
+  id, customer_id, business_id, service_name, scheduled_at, stage
+) VALUES (
+  'b0000000-0000-0000-0000-0000000000ee',
+  '22222222-2222-2222-2222-222222222222',
+  'b0000000-0000-0000-0000-000000000001',
+  'Painting',
+  NOW(),
+  'booked'
+) ON CONFLICT (id) DO NOTHING;
+
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.submit_rating('b0000000-0000-0000-0000-0000000000ee', 3);
+    RAISE EXCEPTION 'FAIL 3.l: submit_rating allowed on non-completed booking!';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%Illegal transition%' THEN
+      RAISE NOTICE 'PASS 3.l: submit_rating correctly rejects non-completed booking.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
 -- -----------------------------------------------------------------------------
 -- CLEANUP
 -- -----------------------------------------------------------------------------
