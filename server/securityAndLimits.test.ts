@@ -199,6 +199,10 @@ test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects
       () => requireAdmin(`Bearer ${validBypassToken}`, spoofedCtx),
       (err: unknown) => err instanceof AdminCheckError && err.code === 'missing_token'
     );
+    // Paired success: same env, same token, but from a real local socket -> succeeds
+    await assert.doesNotReject(() =>
+      requireAdmin(`Bearer ${validBypassToken}`, validCtx)
+    );
 
     // 3. Spoofed X-Forwarded-For: 127.0.0.1 with external socket -> REJECTED
     //    isLocalhostDevRequest never reads X-Forwarded-For, only remoteAddress
@@ -208,10 +212,22 @@ test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects
       () => requireAdmin(`Bearer ${validBypassToken}`, proxiedCtx),
       (err: unknown) => err instanceof AdminCheckError && err.code === 'missing_token'
     );
+    // Paired success: from ::ffff:127.0.0.1 -> succeeds (proves rejection was about the address)
+    await assert.doesNotReject(() =>
+      requireAdmin(`Bearer ${validBypassToken}`, { remoteAddress: '::ffff:127.0.0.1' })
+    );
 
     // 4. No remoteAddress at all -> REJECTED
     assert.equal(isLocalhostDevRequest({}), false);
     assert.equal(isLocalhostDevRequest(undefined), false);
+    await assert.rejects(
+      () => requireAdmin(`Bearer ${validBypassToken}`, {}),
+      (err: unknown) => err instanceof AdminCheckError
+    );
+    // Paired success: same call with remoteAddress supplied -> succeeds
+    await assert.doesNotReject(() =>
+      requireAdmin(`Bearer ${validBypassToken}`, { remoteAddress: '::1' })
+    );
 
     // 5. ALLOW_DEV_BYPASS not '1' -> REJECTED even on localhost
     process.env.ALLOW_DEV_BYPASS = '0';
@@ -220,7 +236,12 @@ test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects
       () => requireAdmin(`Bearer ${validBypassToken}`, validCtx),
       (err: unknown) => err instanceof AdminCheckError
     );
+    // Paired success: restore ALLOW_DEV_BYPASS=1 -> same call succeeds
     process.env.ALLOW_DEV_BYPASS = '1';
+    assert.equal(isLocalhostDevRequest(validCtx), true, 'after restoring ALLOW_DEV_BYPASS, localhost must be accepted');
+    await assert.doesNotReject(() =>
+      requireAdmin(`Bearer ${validBypassToken}`, validCtx)
+    );
 
     // 6. In production -> strictly denied even on loopback
     process.env.NODE_ENV = 'production';
@@ -228,6 +249,12 @@ test('Admin Auth: dev bypass strictly validates socket remoteAddress and rejects
     await assert.rejects(
       () => requireAdmin(`Bearer ${validBypassToken}`, validCtx),
       (err: unknown) => err instanceof AdminCheckError
+    );
+    // Paired success: restore NODE_ENV=development -> same call succeeds
+    process.env.NODE_ENV = 'development';
+    assert.equal(isLocalhostDevRequest(validCtx), true, 'after restoring development mode, localhost must be accepted');
+    await assert.doesNotReject(() =>
+      requireAdmin(`Bearer ${validBypassToken}`, validCtx)
     );
   } finally {
     process.env = origEnv;
