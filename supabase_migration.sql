@@ -578,7 +578,10 @@ BEGIN
 END;
 $$;
 
--- Atomic SECURITY DEFINER function for database-persisted credit usage
+-- Atomic SECURITY DEFINER function for database-persisted credit usage.
+-- This is a GLOBAL counter (not per-user) so it MUST be callable only by
+-- service_role. The server calls it with the service key from env; callers
+-- and caps are never trusted from signed-in users (clause 15.2 / 10.5).
 CREATE OR REPLACE FUNCTION public.record_credit_usage_atomic(
   p_chars INT DEFAULT 0,
   p_audio_sec INT DEFAULT 0,
@@ -600,9 +603,9 @@ DECLARE
   v_m_audio INT;
   v_now TIMESTAMPTZ := NOW();
 BEGIN
-  IF auth.uid() IS NULL THEN
-    RAISE EXCEPTION 'Not authenticated';
-  END IF;
+  -- No auth.uid() check: this function is service_role-only (REVOKE from
+  -- PUBLIC, anon, authenticated below). The server authenticates the user
+  -- first, then calls this with the service key.
 
   v_day := TO_CHAR(v_now AT TIME ZONE 'UTC', 'YYYY-MM-DD');
   v_month := TO_CHAR(v_now AT TIME ZONE 'UTC', 'YYYY-MM');
@@ -1097,7 +1100,7 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 REVOKE EXECUTE ON FUNCTION public.has_role(text) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.increment_voice_session(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.record_rate_limit_turn(TEXT, TEXT) FROM PUBLIC, anon;
-REVOKE EXECUTE ON FUNCTION public.record_credit_usage_atomic(INT, INT, INT, INT, INT, INT) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.record_credit_usage_atomic(INT, INT, INT, INT, INT, INT) FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION public.accept_offer(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.confirm_booking(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.mark_booking_completed(UUID, TEXT) FROM PUBLIC, anon;
@@ -1118,7 +1121,7 @@ REVOKE EXECUTE ON FUNCTION public.process_booking_reminders() FROM PUBLIC, anon,
 GRANT EXECUTE ON FUNCTION public.has_role(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.increment_voice_session(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.record_rate_limit_turn(TEXT, TEXT) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.record_credit_usage_atomic(INT, INT, INT, INT, INT, INT) TO authenticated;
+-- record_credit_usage_atomic is service_role-only (global counter, not per-user)
 GRANT EXECUTE ON FUNCTION public.accept_offer(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.confirm_booking(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.mark_booking_completed(UUID, TEXT) TO authenticated;
@@ -1131,11 +1134,16 @@ GRANT EXECUTE ON FUNCTION public.perform_business_recompute(UUID) TO postgres, s
 GRANT EXECUTE ON FUNCTION public.process_expired_offers() TO postgres, service_role;
 GRANT EXECUTE ON FUNCTION public.process_order_auto_close() TO postgres, service_role;
 GRANT EXECUTE ON FUNCTION public.process_booking_reminders() TO postgres, service_role;
+GRANT EXECUTE ON FUNCTION public.record_credit_usage_atomic(INT, INT, INT, INT, INT, INT) TO postgres, service_role;
 
 -- ==============================================================================
 -- 21. PG_CRON SCHEDULED JOBS
 -- ==============================================================================
--- Attempt extension creation if allowed, and schedule background jobs idempotently
+-- NOTE: pg_cron must be enabled in the Supabase Dashboard under
+-- Database > Extensions BEFORE running this migration.
+-- Attempt extension creation if allowed, and schedule background jobs idempotently.
+-- cron.schedule with a named job performs an upsert: if the jobname already
+-- exists the schedule is updated in place, so re-running this migration is safe.
 DO $$
 BEGIN
   BEGIN
@@ -1146,9 +1154,6 @@ BEGIN
 
   IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
     -- 1. Expire unaccepted offers older than 2 minutes (every minute)
-    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'expire-unaccepted-offers') THEN
-      PERFORM cron.unschedule('expire-unaccepted-offers');
-    END IF;
     PERFORM cron.schedule(
       'expire-unaccepted-offers',
       '* * * * *',
@@ -1156,9 +1161,6 @@ BEGIN
     );
 
     -- 2. Auto-close orders 48 hours after On the way (every 10 minutes)
-    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'auto-close-delivered-orders') THEN
-      PERFORM cron.unschedule('auto-close-delivered-orders');
-    END IF;
     PERFORM cron.schedule(
       'auto-close-delivered-orders',
       '*/10 * * * *',
@@ -1166,9 +1168,6 @@ BEGIN
     );
 
     -- 3. Process booking reminders (every 10 minutes)
-    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'process-booking-reminders') THEN
-      PERFORM cron.unschedule('process-booking-reminders');
-    END IF;
     PERFORM cron.schedule(
       'process-booking-reminders',
       '*/10 * * * *',

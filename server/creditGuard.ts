@@ -242,24 +242,26 @@ export function getCreditGuardStatus(): {
 }
 
 /**
- * Async credit guard that invokes Supabase atomic RPC when configured with caller's own token.
- * Falls back to local disk persistence for local development.
+ * Async credit guard that invokes Supabase atomic RPC with the service_role
+ * key from server env (never the caller's token, never logged).
+ * This is a GLOBAL counter — only the server may update it.
+ * Falls back to local disk persistence when Supabase is not configured.
+ * The disk fallback checks AND records atomically (same as the DB function).
  */
 export async function recordCreditUsageAsync(
   chars = 0,
   audioSec = 0,
-  authHeader?: string
 ): Promise<{ allowed: boolean; reason?: string }> {
   const url = process.env.SUPABASE_URL?.replace(/\/+$/, '');
-  const anonKey = process.env.SUPABASE_ANON_KEY;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-  if (url && anonKey && authHeader && !authHeader.includes('mock-random-dev-token')) {
+  if (url && serviceKey) {
     try {
       const res = await fetch(`${url}/rest/v1/rpc/record_credit_usage_atomic`, {
         method: 'POST',
         headers: {
-          apikey: anonKey,
-          Authorization: authHeader,
+          apikey: serviceKey,
+          Authorization: `Bearer ${serviceKey}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -273,10 +275,10 @@ export async function recordCreditUsageAsync(
       });
 
       if (res.ok) {
-        const data = (await res.json()) as any;
+        const data = (await res.json()) as Record<string, unknown>;
         return {
           allowed: Boolean(data.allowed),
-          reason: data.reason,
+          reason: typeof data.reason === 'string' ? data.reason : undefined,
         };
       }
     } catch {
@@ -284,12 +286,39 @@ export async function recordCreditUsageAsync(
     }
   }
 
-  // Local fallback
-  try {
-    if (chars > 0) checkCreditGuard(chars);
-    if (audioSec > 0) checkSttCreditGuard(audioSec);
-    return { allowed: true };
-  } catch (err: any) {
-    return { allowed: false, reason: err?.message };
+  // Local fallback: check AND record atomically to match DB strictness
+  const state = loadCreditGuardState();
+  const dailyCap = getDailyCap();
+  const monthlyCap = getMonthlyCap();
+  const dailyAudioCap = getDailyAudioSecCap();
+  const monthlyAudioCap = getMonthlyAudioSecCap();
+
+  if (state.isQuotaExceeded) {
+    return { allowed: false, reason: 'QUOTA_EXCEEDED' };
   }
+  if (chars > 0 && state.dailyChars + chars > dailyCap) {
+    return { allowed: false, reason: 'DAILY_LIMIT_EXCEEDED' };
+  }
+  if (chars > 0 && state.monthlyChars + chars > monthlyCap) {
+    return { allowed: false, reason: 'MONTHLY_LIMIT_EXCEEDED' };
+  }
+  if (audioSec > 0 && state.dailyAudioSec + audioSec > dailyAudioCap) {
+    return { allowed: false, reason: 'DAILY_AUDIO_LIMIT_EXCEEDED' };
+  }
+  if (audioSec > 0 && state.monthlyAudioSec + audioSec > monthlyAudioCap) {
+    return { allowed: false, reason: 'MONTHLY_AUDIO_LIMIT_EXCEEDED' };
+  }
+
+  // Record usage atomically (check passed, now record)
+  if (chars > 0) {
+    state.dailyChars += chars;
+    state.monthlyChars += chars;
+  }
+  if (audioSec > 0) {
+    state.dailyAudioSec += Math.ceil(audioSec);
+    state.monthlyAudioSec += Math.ceil(audioSec);
+  }
+  saveCreditGuardState(state);
+
+  return { allowed: true };
 }
