@@ -481,6 +481,186 @@ ALTER TABLE public.credit_usage ENABLE ROW LEVEL SECURITY;
 -- Service role only - zero direct client read/write access.
 REVOKE ALL ON public.credit_usage FROM PUBLIC, anon, authenticated;
 
+-- Atomic SECURITY DEFINER function for database-persisted rate limiting
+CREATE OR REPLACE FUNCTION public.record_rate_limit_turn(
+  p_purpose TEXT,
+  p_session_id TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid TEXT;
+  v_now TIMESTAMPTZ := NOW();
+  v_rec RECORD;
+  v_count INT;
+  v_oldest TIMESTAMPTZ;
+  v_retry_after INT;
+BEGIN
+  v_uid := auth.uid()::text;
+  IF v_uid IS NULL OR v_uid = '' THEN
+    RAISE EXCEPTION 'Not authenticated';
+  END IF;
+
+  IF p_purpose NOT IN ('lab', 'conversation') THEN
+    RAISE EXCEPTION 'Invalid rate limit purpose';
+  END IF;
+
+  IF p_purpose = 'lab' THEN
+    -- 10 requests per 10 minutes sliding window
+    SELECT * INTO v_rec FROM public.rate_limits
+    WHERE user_id = v_uid AND purpose = 'lab' AND session_id = ''
+    FOR UPDATE;
+
+    IF FOUND THEN
+      IF (v_now - v_rec.window_start) < INTERVAL '10 minutes' THEN
+        IF v_rec.request_count >= 10 THEN
+          v_retry_after := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_rec.window_start + INTERVAL '10 minutes' - v_now)))::INT);
+          RETURN jsonb_build_object('allowed', false, 'remaining', 0, 'retry_after_seconds', v_retry_after);
+        ELSE
+          UPDATE public.rate_limits
+          SET request_count = request_count + 1, updated_at = v_now
+          WHERE user_id = v_uid AND purpose = 'lab' AND session_id = '';
+          RETURN jsonb_build_object('allowed', true, 'remaining', 10 - (v_rec.request_count + 1), 'retry_after_seconds', 0);
+        END IF;
+      ELSE
+        -- Window expired, reset window
+        UPDATE public.rate_limits
+        SET request_count = 1, window_start = v_now, updated_at = v_now
+        WHERE user_id = v_uid AND purpose = 'lab' AND session_id = '';
+        RETURN jsonb_build_object('allowed', true, 'remaining', 9, 'retry_after_seconds', 0);
+      END IF;
+    ELSE
+      INSERT INTO public.rate_limits (user_id, purpose, session_id, request_count, window_start, updated_at)
+      VALUES (v_uid, 'lab', '', 1, v_now, v_now);
+      RETURN jsonb_build_object('allowed', true, 'remaining', 9, 'retry_after_seconds', 0);
+    END IF;
+
+  ELSE -- 'conversation'
+    -- Max 3 sessions per hour. Each session max 20 requests.
+    IF p_session_id IS NULL OR p_session_id = '' THEN
+      p_session_id := 'default-session-' || v_uid;
+    END IF;
+
+    SELECT * INTO v_rec FROM public.rate_limits
+    WHERE user_id = v_uid AND purpose = 'conversation' AND session_id = p_session_id
+    FOR UPDATE;
+
+    IF FOUND THEN
+      IF v_rec.request_count >= 20 THEN
+        RETURN jsonb_build_object('allowed', false, 'remaining', 0, 'retry_after_seconds', 60);
+      ELSE
+        UPDATE public.rate_limits
+        SET request_count = request_count + 1, updated_at = v_now
+        WHERE user_id = v_uid AND purpose = 'conversation' AND session_id = p_session_id;
+        RETURN jsonb_build_object('allowed', true, 'remaining', 20 - (v_rec.request_count + 1), 'retry_after_seconds', 0);
+      END IF;
+    ELSE
+      -- Check active sessions in the last hour
+      SELECT COUNT(*), MIN(window_start) INTO v_count, v_oldest
+      FROM public.rate_limits
+      WHERE user_id = v_uid AND purpose = 'conversation' AND (v_now - window_start) < INTERVAL '1 hour';
+
+      IF v_count >= 3 THEN
+        v_retry_after := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_oldest + INTERVAL '1 hour' - v_now)))::INT);
+        RETURN jsonb_build_object('allowed', false, 'remaining', 0, 'retry_after_seconds', v_retry_after);
+      ELSE
+        INSERT INTO public.rate_limits (user_id, purpose, session_id, request_count, window_start, updated_at)
+        VALUES (v_uid, 'conversation', p_session_id, 1, v_now, v_now)
+        ON CONFLICT (user_id, purpose, session_id)
+        DO UPDATE SET request_count = 1, window_start = v_now, updated_at = v_now;
+        RETURN jsonb_build_object('allowed', true, 'remaining', 19, 'retry_after_seconds', 0);
+      END IF;
+    END IF;
+  END IF;
+END;
+$$;
+
+-- Atomic SECURITY DEFINER function for database-persisted credit usage
+CREATE OR REPLACE FUNCTION public.record_credit_usage_atomic(
+  p_chars INT DEFAULT 0,
+  p_audio_sec INT DEFAULT 0,
+  p_daily_char_cap INT DEFAULT 400,
+  p_monthly_char_cap INT DEFAULT 8000,
+  p_daily_audio_cap INT DEFAULT 120,
+  p_monthly_audio_cap INT DEFAULT 2400
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_day TEXT;
+  v_month TEXT;
+  v_rec RECORD;
+  v_m_chars INT;
+  v_m_audio INT;
+  v_now TIMESTAMPTZ := NOW();
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Not authenticated';
+  END IF;
+
+  v_day := TO_CHAR(v_now AT TIME ZONE 'UTC', 'YYYY-MM-DD');
+  v_month := TO_CHAR(v_now AT TIME ZONE 'UTC', 'YYYY-MM');
+
+  -- Lock today's row or initialize it
+  SELECT * INTO v_rec FROM public.credit_usage WHERE day = v_day FOR UPDATE;
+  IF NOT FOUND THEN
+    INSERT INTO public.credit_usage (day, daily_chars, monthly_chars, daily_audio_sec, monthly_audio_sec, quota_exceeded, updated_at)
+    VALUES (v_day, 0, 0, 0, 0, FALSE, v_now)
+    ON CONFLICT (day) DO NOTHING;
+    SELECT * INTO v_rec FROM public.credit_usage WHERE day = v_day FOR UPDATE;
+  END IF;
+
+  IF v_rec.quota_exceeded THEN
+    RETURN jsonb_build_object('allowed', false, 'reason', 'QUOTA_EXCEEDED');
+  END IF;
+
+  -- Check monthly totals for this calendar month
+  SELECT COALESCE(SUM(daily_chars), 0), COALESCE(SUM(daily_audio_sec), 0)
+  INTO v_m_chars, v_m_audio
+  FROM public.credit_usage
+  WHERE day LIKE v_month || '%';
+
+  IF (v_rec.daily_chars + p_chars) > p_daily_char_cap THEN
+    RETURN jsonb_build_object('allowed', false, 'reason', 'DAILY_LIMIT_EXCEEDED');
+  END IF;
+
+  IF (v_m_chars + p_chars) > p_monthly_char_cap THEN
+    RETURN jsonb_build_object('allowed', false, 'reason', 'MONTHLY_LIMIT_EXCEEDED');
+  END IF;
+
+  IF (v_rec.daily_audio_sec + p_audio_sec) > p_daily_audio_cap THEN
+    RETURN jsonb_build_object('allowed', false, 'reason', 'DAILY_AUDIO_LIMIT_EXCEEDED');
+  END IF;
+
+  IF (v_m_audio + p_audio_sec) > p_monthly_audio_cap THEN
+    RETURN jsonb_build_object('allowed', false, 'reason', 'MONTHLY_AUDIO_LIMIT_EXCEEDED');
+  END IF;
+
+  UPDATE public.credit_usage
+  SET
+    daily_chars = daily_chars + p_chars,
+    monthly_chars = v_m_chars + p_chars,
+    daily_audio_sec = daily_audio_sec + p_audio_sec,
+    monthly_audio_sec = v_m_audio + p_audio_sec,
+    updated_at = v_now
+  WHERE day = v_day;
+
+  RETURN jsonb_build_object(
+    'allowed', true,
+    'daily_chars', v_rec.daily_chars + p_chars,
+    'monthly_chars', v_m_chars + p_chars,
+    'daily_audio_sec', v_rec.daily_audio_sec + p_audio_sec,
+    'monthly_audio_sec', v_m_audio + p_audio_sec
+  );
+END;
+$$;
+
 -- 19. USER ROLES & RBAC
 CREATE TABLE IF NOT EXISTS public.user_roles (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -916,6 +1096,8 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 -- Revoke all execute privileges from PUBLIC and anon by default
 REVOKE EXECUTE ON FUNCTION public.has_role(text) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.increment_voice_session(UUID) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.record_rate_limit_turn(TEXT, TEXT) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.record_credit_usage_atomic(INT, INT, INT, INT, INT, INT) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.accept_offer(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.confirm_booking(UUID) FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.mark_booking_completed(UUID, TEXT) FROM PUBLIC, anon;
@@ -932,9 +1114,11 @@ REVOKE EXECUTE ON FUNCTION public.process_expired_offers() FROM PUBLIC, anon, au
 REVOKE EXECUTE ON FUNCTION public.process_order_auto_close() FROM PUBLIC, anon, authenticated;
 REVOKE EXECUTE ON FUNCTION public.process_booking_reminders() FROM PUBLIC, anon, authenticated;
 
--- Grant state functions and role checks strictly to authenticated users
+-- Grant state functions, limits, and role checks strictly to authenticated users
 GRANT EXECUTE ON FUNCTION public.has_role(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.increment_voice_session(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.record_rate_limit_turn(TEXT, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.record_credit_usage_atomic(INT, INT, INT, INT, INT, INT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.accept_offer(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.confirm_booking(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.mark_booking_completed(UUID, TEXT) TO authenticated;
@@ -951,11 +1135,20 @@ GRANT EXECUTE ON FUNCTION public.process_booking_reminders() TO postgres, servic
 -- ==============================================================================
 -- 21. PG_CRON SCHEDULED JOBS
 -- ==============================================================================
--- Schedule background jobs if pg_cron extension is available
+-- Attempt extension creation if allowed, and schedule background jobs idempotently
 DO $$
 BEGIN
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_cron;
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+
   IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
     -- 1. Expire unaccepted offers older than 2 minutes (every minute)
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'expire-unaccepted-offers') THEN
+      PERFORM cron.unschedule('expire-unaccepted-offers');
+    END IF;
     PERFORM cron.schedule(
       'expire-unaccepted-offers',
       '* * * * *',
@@ -963,6 +1156,9 @@ BEGIN
     );
 
     -- 2. Auto-close orders 48 hours after On the way (every 10 minutes)
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'auto-close-delivered-orders') THEN
+      PERFORM cron.unschedule('auto-close-delivered-orders');
+    END IF;
     PERFORM cron.schedule(
       'auto-close-delivered-orders',
       '*/10 * * * *',
@@ -970,6 +1166,9 @@ BEGIN
     );
 
     -- 3. Process booking reminders (every 10 minutes)
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'process-booking-reminders') THEN
+      PERFORM cron.unschedule('process-booking-reminders');
+    END IF;
     PERFORM cron.schedule(
       'process-booking-reminders',
       '*/10 * * * *',
