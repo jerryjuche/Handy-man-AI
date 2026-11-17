@@ -345,6 +345,7 @@ test('Endpoint /api/voice/dev-token: calls real route handler on real server and
 
 test('Admin Auth: rejects client user_metadata and requires app_metadata or DB role', async () => {
   const origEnv = { ...process.env };
+  const origFetch = globalThis.fetch;
   process.env.NODE_ENV = 'production';
   process.env.SUPABASE_URL = 'https://mock.supabase.co';
   process.env.SUPABASE_ANON_KEY = 'mock-anon-key';
@@ -399,6 +400,7 @@ test('Admin Auth: rejects client user_metadata and requires app_metadata or DB r
 
     await assert.doesNotReject(() => requireAdmin('Bearer mock-token'));
   } finally {
+    globalThis.fetch = origFetch;
     process.env = origEnv;
   }
 });
@@ -456,5 +458,137 @@ test('Speech Adapters: 402 / 429 response triggers graceful fallback to browser 
     globalThis.fetch = origFetch;
     BrowserTextToSpeech.prototype.speak = origSpeak;
     BrowserSpeechToText.prototype.transcribe = origTranscribe;
+  }
+});
+
+// -------------------------------------------------------------
+// Database-persisted Rate Limit & Credit Guard Route Tests
+// -------------------------------------------------------------
+test('Route /api/voice: calls atomic Supabase rate limit & credit RPCs with caller token and returns 429/402', async () => {
+  const origEnv = { ...process.env };
+  const origFetch = globalThis.fetch;
+  const express = (await import('express')).default;
+  const { voiceRouter } = await import('./voiceRoutes.ts');
+  const { recordCreditUsageAsync } = await import('./creditGuard.ts');
+
+  process.env.NODE_ENV = 'production';
+  process.env.SUPABASE_URL = 'https://mock.supabase.co';
+  process.env.SUPABASE_ANON_KEY = 'mock-anon-key';
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/voice', voiceRouter);
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const port = (server.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}/api/voice`;
+
+  let supabaseRpcCalled = false;
+  let callerTokenUsed = '';
+  let mockRpcAllowed = false;
+
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (urlStr.includes('127.0.0.1')) {
+      return origFetch(url, init);
+    }
+
+    if (urlStr.includes('/auth/v1/user')) {
+      return new Response(
+        JSON.stringify({
+          id: 'user-db-rate-123',
+          email: 'ratelimit@test.com',
+          app_metadata: {},
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (urlStr.includes('/rest/v1/rpc/record_rate_limit_turn')) {
+      supabaseRpcCalled = true;
+      const headers = (init?.headers || {}) as Record<string, string>;
+      callerTokenUsed = headers['Authorization'] || '';
+
+      if (!mockRpcAllowed) {
+        return new Response(
+          JSON.stringify({
+            allowed: false,
+            remaining: 0,
+            retry_after_seconds: 45,
+          }),
+          { status: 200 }
+        );
+      } else {
+        return new Response(
+          JSON.stringify({
+            allowed: true,
+            remaining: 9,
+            retry_after_seconds: 0,
+          }),
+          { status: 200 }
+        );
+      }
+    }
+
+    if (urlStr.includes('/rest/v1/rpc/record_credit_usage_atomic')) {
+      return new Response(
+        JSON.stringify({
+          allowed: false,
+          reason: 'DAILY_LIMIT_EXCEEDED',
+        }),
+        { status: 200 }
+      );
+    }
+
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. When Supabase rate limit RPC returns allowed: false -> Route returns 429 with Retry-After: 45
+    mockRpcAllowed = false;
+    const rateLimitRes = await fetch(`${baseUrl}/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer user-jwt-token-xyz',
+      },
+      body: JSON.stringify({
+        text: 'Hello world',
+        language: 'en',
+      }),
+    });
+
+    assert.equal(rateLimitRes.status, 429);
+    assert.equal(rateLimitRes.headers.get('retry-after'), '45');
+    const rateLimitData = (await rateLimitRes.json()) as any;
+    assert.equal(rateLimitData.error?.code, 'rate_limited');
+    assert.equal(supabaseRpcCalled, true, 'Supabase record_rate_limit_turn RPC must be called');
+    assert.equal(callerTokenUsed, 'Bearer user-jwt-token-xyz', 'Caller own token must be passed to Supabase');
+
+    // 2. Paired success: When Supabase rate limit RPC returns allowed: true -> passes rate limiter
+    mockRpcAllowed = true;
+    const allowedRes = await fetch(`${baseUrl}/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer user-jwt-token-xyz',
+      },
+      body: JSON.stringify({
+        text: 'Hello world',
+        language: 'en',
+      }),
+    });
+    // In production without ElevenLabs API key, passes rate limiter and fails on config, NOT 429
+    assert.notEqual(allowedRes.status, 429, 'Allowed rate limit should not return 429');
+
+    // 3. Test recordCreditUsageAsync RPC call directly
+    const creditBlocked = await recordCreditUsageAsync(50, 0, 'Bearer user-jwt-token-xyz');
+    assert.equal(creditBlocked.allowed, false);
+    assert.equal(creditBlocked.reason, 'DAILY_LIMIT_EXCEEDED');
+  } finally {
+    server.close();
+    globalThis.fetch = origFetch;
+    process.env = origEnv;
   }
 });
