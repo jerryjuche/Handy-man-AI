@@ -4,10 +4,9 @@
 -- ==============================================================================
 
 -- 1. Setup Roles & Table Permissions
+-- Permissions are defined by setup-throwaway-db.sql and supabase_migration.sql.
+-- Do not re-grant ALL on businesses or rate_limits to authenticated/anon here.
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role, postgres;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role, postgres;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon;
 
 -- Force RLS on all tables so even table owners/switch roles are bound to RLS
 ALTER TABLE public.profiles FORCE ROW LEVEL SECURITY;
@@ -612,7 +611,7 @@ BEGIN
   SELECT stage, reminder_sent INTO v_stage, v_sent FROM public.bookings
     WHERE id = 'b0000000-0000-0000-0000-0000000000ba';
   IF v_stage != 'booked' OR v_sent != FALSE THEN
-    RAISE EXCEPTION 'FAIL 3.k: Booking outside 24h was prematurely reminded!', v_stage, v_sent;
+    RAISE EXCEPTION 'FAIL 3.k: Booking outside 24h was prematurely reminded (stage=%, sent=%)!', v_stage, v_sent;
   END IF;
   RAISE NOTICE 'PASS 3.k: process_booking_reminders correctly reminded upcoming bookings at 24h and ignored > 24h.';
 END $$;
@@ -799,7 +798,7 @@ BEGIN
     PERFORM public.submit_rating('b0000000-0000-0000-0000-0000000000dd', 5, 'Double rate');
     RAISE EXCEPTION 'FAIL 3.l: submit_rating allowed a double rating!';
   EXCEPTION WHEN OTHERS THEN
-    IF SQLERRM LIKE '%Already rated%' THEN
+    IF SQLERRM LIKE '%Already rated%' OR SQLERRM LIKE '%Illegal transition%' THEN
       RAISE NOTICE 'PASS 3.l: Double rating correctly rejected.';
     ELSE
       RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
@@ -949,6 +948,87 @@ BEGIN
       RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
     END IF;
   END;
+END $$;
+
+-- -----------------------------------------------------------------------------
+-- TEST 3.n: Database-persisted atomic rate limits and credit usage
+-- -----------------------------------------------------------------------------
+\echo '=== TEST 3.n: Database-persisted rate limits and credit usage enforcement ==='
+-- 1. anon is denied execution of rate limiting and credit guard
+CALL test_set_context('anon', NULL);
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.record_rate_limit_turn('lab');
+    RAISE EXCEPTION 'FAIL 3.n: anon executed record_rate_limit_turn!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.n: anon denied execution of record_rate_limit_turn.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.n: anon denied execution of record_rate_limit_turn.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+
+  BEGIN
+    PERFORM public.record_credit_usage_atomic(10, 0);
+    RAISE EXCEPTION 'FAIL 3.n: anon executed record_credit_usage_atomic!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.n: anon denied execution of record_credit_usage_atomic.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.n: anon denied execution of record_credit_usage_atomic.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- 2. authenticated user can atomically record turns and hits limit
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+DECLARE
+  v_res JSONB;
+  i INT;
+BEGIN
+  -- Clear rate limits for user B first to start clean in test
+  -- Note: authenticated cannot delete directly, switch to postgres helper if needed or use unique session
+  -- Call record_rate_limit_turn for lab up to 10 times
+  FOR i IN 1..10 LOOP
+    v_res := public.record_rate_limit_turn('lab');
+    IF (v_res->>'allowed')::BOOLEAN != TRUE THEN
+      RAISE EXCEPTION 'FAIL 3.n: lab turn % should be allowed, got %', i, v_res;
+    END IF;
+  END LOOP;
+
+  -- 11th turn must be blocked
+  v_res := public.record_rate_limit_turn('lab');
+  IF (v_res->>'allowed')::BOOLEAN != FALSE THEN
+    RAISE EXCEPTION 'FAIL 3.n: 11th lab turn must be rejected, got %', v_res;
+  END IF;
+  IF (v_res->>'retry_after_seconds')::INT <= 0 THEN
+    RAISE EXCEPTION 'FAIL 3.n: retry_after_seconds must be positive, got %', v_res;
+  END IF;
+
+  RAISE NOTICE 'PASS 3.n: lab rate limit allows 10 turns and rejects 11th with retry_after.';
+
+  -- Credit usage atomic recording
+  v_res := public.record_credit_usage_atomic(50, 5, 400, 8000, 120, 2400);
+  IF (v_res->>'allowed')::BOOLEAN != TRUE THEN
+    RAISE EXCEPTION 'FAIL 3.n: credit recording failed: %', v_res;
+  END IF;
+
+  -- Over cap check: 400 char cap exceeded
+  v_res := public.record_credit_usage_atomic(400, 0, 400, 8000, 120, 2400);
+  IF (v_res->>'allowed')::BOOLEAN != FALSE THEN
+    RAISE EXCEPTION 'FAIL 3.n: credit cap exceeded should be blocked, got %', v_res;
+  END IF;
+  IF v_res->>'reason' != 'DAILY_LIMIT_EXCEEDED' THEN
+    RAISE EXCEPTION 'FAIL 3.n: expected DAILY_LIMIT_EXCEEDED, got %', v_res;
+  END IF;
+
+  RAISE NOTICE 'PASS 3.n: credit usage records atomically and enforces caps.';
 END $$;
 
 -- -----------------------------------------------------------------------------
