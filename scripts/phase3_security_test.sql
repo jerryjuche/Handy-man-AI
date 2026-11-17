@@ -8,6 +8,33 @@
 -- Do not re-grant ALL on businesses or rate_limits to authenticated/anon here.
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 
+-- Pre-flight: verify harness roles cannot bypass RLS
+DO $$
+DECLARE
+  v_bypass BOOLEAN;
+BEGIN
+  SELECT rolbypassrls INTO v_bypass FROM pg_roles WHERE rolname = 'anon';
+  IF v_bypass THEN
+    RAISE EXCEPTION 'FAIL pre-flight: anon has rolbypassrls = true';
+  END IF;
+  RAISE NOTICE 'OK: anon rolbypassrls = false';
+
+  SELECT rolbypassrls INTO v_bypass FROM pg_roles WHERE rolname = 'authenticated';
+  IF v_bypass THEN
+    RAISE EXCEPTION 'FAIL pre-flight: authenticated has rolbypassrls = true';
+  END IF;
+  RAISE NOTICE 'OK: authenticated rolbypassrls = false';
+
+  SELECT rolbypassrls INTO v_bypass FROM pg_roles WHERE rolname = 'service_role';
+  IF v_bypass THEN
+    -- In Supabase, service_role has BYPASSRLS. In our harness, it does not.
+    -- This is an expected difference; note it.
+    RAISE NOTICE 'NOTE: service_role rolbypassrls = true (matches Supabase production)';
+  ELSE
+    RAISE NOTICE 'NOTE: service_role rolbypassrls = false (harness differs from Supabase production where it is true)';
+  END IF;
+END $$;
+
 -- Force RLS on all tables so even table owners/switch roles are bound to RLS
 ALTER TABLE public.profiles FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.private_contacts FORCE ROW LEVEL SECURITY;
@@ -30,7 +57,7 @@ ALTER TABLE public.wait_list FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.voice_usage FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.user_roles FORCE ROW LEVEL SECURITY;
 
--- Helper to set current role and auth.uid()
+-- Helper to set current role and auth.uid() — prints current_user to verify
 CREATE OR REPLACE PROCEDURE test_set_context(p_role TEXT, p_uid UUID) AS $$
 BEGIN
   PERFORM set_config('role', p_role, false);
@@ -41,6 +68,7 @@ BEGIN
     PERFORM set_config('request.jwt.claim.sub', '', false);
     PERFORM set_config('request.jwt.claim.role', p_role, false);
   END IF;
+  RAISE NOTICE '  SET ROLE -> % (current_user = %)', p_role, current_user;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -790,20 +818,29 @@ BEGIN
   RAISE NOTICE 'PASS 3.l: submit_rating succeeded for booking customer.';
 END $$;
 
--- Double rating must be rejected
+-- Double rating must be rejected AND rating count remains exactly 1
 CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
 DO $$
+DECLARE
+  v_count INT;
 BEGIN
   BEGIN
     PERFORM public.submit_rating('b0000000-0000-0000-0000-0000000000dd', 5, 'Double rate');
     RAISE EXCEPTION 'FAIL 3.l: submit_rating allowed a double rating!';
   EXCEPTION WHEN OTHERS THEN
     IF SQLERRM LIKE '%Already rated%' OR SQLERRM LIKE '%Illegal transition%' THEN
-      RAISE NOTICE 'PASS 3.l: Double rating correctly rejected.';
+      NULL; -- expected rejection
     ELSE
       RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
     END IF;
   END;
+
+  SELECT COUNT(*) INTO v_count FROM public.ratings WHERE booking_id = 'b0000000-0000-0000-0000-0000000000dd';
+  IF v_count != 1 THEN
+    RAISE EXCEPTION 'FAIL 3.l: expected rating count = 1, found %', v_count;
+  END IF;
+
+  RAISE NOTICE 'PASS 3.l: Double rating correctly rejected AND rating count remains 1.';
 END $$;
 
 -- Rating a non-completed booking must be rejected
@@ -985,50 +1022,89 @@ BEGIN
   END;
 END $$;
 
--- 2. authenticated user can atomically record turns and hits limit
+-- 2. authenticated user is denied direct execution of global credit counter
+CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
+DO $$
+BEGIN
+  BEGIN
+    PERFORM public.record_credit_usage_atomic(50, 0);
+    RAISE EXCEPTION 'FAIL 3.n: authenticated user executed global record_credit_usage_atomic!';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'PASS 3.n: authenticated user denied execution of record_credit_usage_atomic.';
+  WHEN OTHERS THEN
+    IF SQLERRM LIKE '%permission denied%' THEN
+      RAISE NOTICE 'PASS 3.n: authenticated user denied execution of record_credit_usage_atomic.';
+    ELSE
+      RAISE EXCEPTION 'Unexpected error: %', SQLERRM;
+    END IF;
+  END;
+END $$;
+
+-- 3. Paired success: service_role can execute record_credit_usage_atomic
+CALL test_set_context('service_role', NULL);
+DO $$
+DECLARE
+  v_res JSONB;
+BEGIN
+  v_res := public.record_credit_usage_atomic(50, 5, 400, 8000, 120, 2400);
+  IF (v_res->>'allowed')::BOOLEAN != TRUE THEN
+    RAISE EXCEPTION 'FAIL 3.n: service_role credit recording failed: %', v_res;
+  END IF;
+
+  -- Over cap check: 400 char cap exceeded
+  v_res := public.record_credit_usage_atomic(400, 0, 400, 8000, 120, 2400);
+  IF (v_res->>'allowed')::BOOLEAN != FALSE THEN
+    RAISE EXCEPTION 'FAIL 3.n: service_role credit cap exceeded should be blocked, got %', v_res;
+  END IF;
+  IF v_res->>'reason' != 'DAILY_LIMIT_EXCEEDED' THEN
+    RAISE EXCEPTION 'FAIL 3.n: expected DAILY_LIMIT_EXCEEDED, got %', v_res;
+  END IF;
+
+  RAISE NOTICE 'PASS 3.n: service_role executes record_credit_usage_atomic and enforces caps.';
+END $$;
+
+-- 4. Per-user rate limiting via auth.uid() and cross-user isolation
+-- User B executes 10 turns -> allowed; 11th turn -> rejected
 CALL test_set_context('authenticated', '22222222-2222-2222-2222-222222222222');
 DO $$
 DECLARE
   v_res JSONB;
   i INT;
 BEGIN
-  -- Clear rate limits for user B first to start clean in test
-  -- Note: authenticated cannot delete directly, switch to postgres helper if needed or use unique session
-  -- Call record_rate_limit_turn for lab up to 10 times
   FOR i IN 1..10 LOOP
     v_res := public.record_rate_limit_turn('lab');
     IF (v_res->>'allowed')::BOOLEAN != TRUE THEN
-      RAISE EXCEPTION 'FAIL 3.n: lab turn % should be allowed, got %', i, v_res;
+      RAISE EXCEPTION 'FAIL 3.n: User B lab turn % should be allowed, got %', i, v_res;
     END IF;
   END LOOP;
 
-  -- 11th turn must be blocked
+  -- 11th turn must be blocked for User B
   v_res := public.record_rate_limit_turn('lab');
   IF (v_res->>'allowed')::BOOLEAN != FALSE THEN
-    RAISE EXCEPTION 'FAIL 3.n: 11th lab turn must be rejected, got %', v_res;
+    RAISE EXCEPTION 'FAIL 3.n: User B 11th lab turn must be rejected, got %', v_res;
   END IF;
   IF (v_res->>'retry_after_seconds')::INT <= 0 THEN
     RAISE EXCEPTION 'FAIL 3.n: retry_after_seconds must be positive, got %', v_res;
   END IF;
 
-  RAISE NOTICE 'PASS 3.n: lab rate limit allows 10 turns and rejects 11th with retry_after.';
+  RAISE NOTICE 'PASS 3.n: User B rate limit allows 10 turns and blocks 11th with retry_after.';
+END $$;
 
-  -- Credit usage atomic recording
-  v_res := public.record_credit_usage_atomic(50, 5, 400, 8000, 120, 2400);
+-- User C (different user) is completely unaffected by User B's exhausted quota
+CALL test_set_context('authenticated', '33333333-3333-3333-3333-333333333333');
+DO $$
+DECLARE
+  v_res JSONB;
+BEGIN
+  v_res := public.record_rate_limit_turn('lab');
   IF (v_res->>'allowed')::BOOLEAN != TRUE THEN
-    RAISE EXCEPTION 'FAIL 3.n: credit recording failed: %', v_res;
+    RAISE EXCEPTION 'FAIL 3.n: User C first lab turn must be allowed despite User B exhaustion, got %', v_res;
+  END IF;
+  IF (v_res->>'remaining')::INT != 9 THEN
+    RAISE EXCEPTION 'FAIL 3.n: User C expected remaining = 9, got %', v_res->>'remaining';
   END IF;
 
-  -- Over cap check: 400 char cap exceeded
-  v_res := public.record_credit_usage_atomic(400, 0, 400, 8000, 120, 2400);
-  IF (v_res->>'allowed')::BOOLEAN != FALSE THEN
-    RAISE EXCEPTION 'FAIL 3.n: credit cap exceeded should be blocked, got %', v_res;
-  END IF;
-  IF v_res->>'reason' != 'DAILY_LIMIT_EXCEEDED' THEN
-    RAISE EXCEPTION 'FAIL 3.n: expected DAILY_LIMIT_EXCEEDED, got %', v_res;
-  END IF;
-
-  RAISE NOTICE 'PASS 3.n: credit usage records atomically and enforces caps.';
+  RAISE NOTICE 'PASS 3.n: Cross-user isolation verified: User C is unaffected by User B rate limit.';
 END $$;
 
 -- -----------------------------------------------------------------------------

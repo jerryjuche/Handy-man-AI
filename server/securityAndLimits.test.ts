@@ -464,12 +464,11 @@ test('Speech Adapters: 402 / 429 response triggers graceful fallback to browser 
 // -------------------------------------------------------------
 // Database-persisted Rate Limit & Credit Guard Route Tests
 // -------------------------------------------------------------
-test('Route /api/voice: calls atomic Supabase rate limit & credit RPCs with caller token and returns 429/402', async () => {
+test('Route /api/voice: calls atomic Supabase rate limit RPC with caller token and returns 429', async () => {
   const origEnv = { ...process.env };
   const origFetch = globalThis.fetch;
   const express = (await import('express')).default;
   const { voiceRouter } = await import('./voiceRoutes.ts');
-  const { recordCreditUsageAsync } = await import('./creditGuard.ts');
 
   process.env.NODE_ENV = 'production';
   process.env.SUPABASE_URL = 'https://mock.supabase.co';
@@ -531,16 +530,6 @@ test('Route /api/voice: calls atomic Supabase rate limit & credit RPCs with call
       }
     }
 
-    if (urlStr.includes('/rest/v1/rpc/record_credit_usage_atomic')) {
-      return new Response(
-        JSON.stringify({
-          allowed: false,
-          reason: 'DAILY_LIMIT_EXCEEDED',
-        }),
-        { status: 200 }
-      );
-    }
-
     return new Response('Not found', { status: 404 });
   }) as typeof fetch;
 
@@ -581,14 +570,74 @@ test('Route /api/voice: calls atomic Supabase rate limit & credit RPCs with call
     });
     // In production without ElevenLabs API key, passes rate limiter and fails on config, NOT 429
     assert.notEqual(allowedRes.status, 429, 'Allowed rate limit should not return 429');
-
-    // 3. Test recordCreditUsageAsync RPC call directly
-    const creditBlocked = await recordCreditUsageAsync(50, 0, 'Bearer user-jwt-token-xyz');
-    assert.equal(creditBlocked.allowed, false);
-    assert.equal(creditBlocked.reason, 'DAILY_LIMIT_EXCEEDED');
   } finally {
     server.close();
     globalThis.fetch = origFetch;
     process.env = origEnv;
   }
+});
+
+test('Credit guard: recordCreditUsageAsync uses service_role key (never caller token) and disk fallback is equally strict', async () => {
+  const origEnv = { ...process.env };
+  const origFetch = globalThis.fetch;
+  const { recordCreditUsageAsync, resetCreditGuardForTests } = await import('./creditGuard.ts');
+
+  // --- Part A: DB path uses service_role key ---
+  process.env.SUPABASE_URL = 'https://mock.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key-secret';
+
+  let capturedApiKey = '';
+  let capturedAuth = '';
+
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    const headers = (init?.headers || {}) as Record<string, string>;
+    capturedApiKey = headers['apikey'] || '';
+    capturedAuth = headers['Authorization'] || '';
+    return new Response(
+      JSON.stringify({ allowed: false, reason: 'DAILY_LIMIT_EXCEEDED' }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const dbResult = await recordCreditUsageAsync(50, 0);
+  assert.equal(dbResult.allowed, false);
+  assert.equal(dbResult.reason, 'DAILY_LIMIT_EXCEEDED');
+  // The service key (not a caller token) must be used
+  assert.equal(capturedApiKey, 'mock-service-role-key-secret', 'apikey must be the service_role key');
+  assert.equal(capturedAuth, 'Bearer mock-service-role-key-secret', 'Authorization must use the service_role key');
+
+  // --- Part B: Disk fallback checks AND records atomically ---
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  globalThis.fetch = origFetch;
+
+  resetCreditGuardForTests({ dailyChars: 390 }); // 10 chars remaining of 400 daily cap
+  const diskAllowed = await recordCreditUsageAsync(5, 0);
+  assert.equal(diskAllowed.allowed, true, 'Disk: 5 chars with 10 remaining should be allowed');
+
+  // The 5 chars should be recorded, leaving 5 remaining
+  const diskBlocked = await recordCreditUsageAsync(10, 0);
+  assert.equal(diskBlocked.allowed, false, 'Disk: 10 chars with only 5 remaining must be blocked');
+  assert.equal(diskBlocked.reason, 'DAILY_LIMIT_EXCEEDED');
+
+  // --- Part C: Paired success (disk at zero usage) ---
+  resetCreditGuardForTests();
+  const diskFresh = await recordCreditUsageAsync(50, 0);
+  assert.equal(diskFresh.allowed, true, 'Disk: fresh state should allow 50 chars');
+
+  process.env = origEnv;
+});
+
+test('Rate limiter: one user cannot affect another user rate-limit row', () => {
+  resetRateLimitsForTests();
+  // User A uses all 10 lab turns
+  for (let i = 0; i < 10; i++) {
+    checkUserRateLimit('user-a', 'lab');
+  }
+  const aBlocked = checkUserRateLimit('user-a', 'lab');
+  assert.equal(aBlocked.allowed, false, 'User A must be blocked after 10 turns');
+
+  // User B must still have full quota
+  const bAllowed = checkUserRateLimit('user-b', 'lab');
+  assert.equal(bAllowed.allowed, true, 'User B must NOT be affected by User A');
+  assert.equal(bAllowed.remaining, 9, 'User B should have 9 remaining');
 });

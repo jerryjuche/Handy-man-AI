@@ -12,17 +12,23 @@ CREATE TABLE IF NOT EXISTS auth.users (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Roles
+-- Roles (matching Supabase permissions: anon and authenticated must NOT bypass RLS)
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
-    CREATE ROLE anon NOLOGIN;
+    CREATE ROLE anon NOLOGIN NOSUPERUSER NOBYPASSRLS;
+  ELSE
+    ALTER ROLE anon NOSUPERUSER NOBYPASSRLS;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
-    CREATE ROLE authenticated NOLOGIN;
+    CREATE ROLE authenticated NOLOGIN NOSUPERUSER NOBYPASSRLS;
+  ELSE
+    ALTER ROLE authenticated NOSUPERUSER NOBYPASSRLS;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-    CREATE ROLE service_role NOLOGIN;
+    CREATE ROLE service_role NOLOGIN NOSUPERUSER BYPASSRLS;
+  ELSE
+    ALTER ROLE service_role NOSUPERUSER BYPASSRLS;
   END IF;
 END $$;
 
